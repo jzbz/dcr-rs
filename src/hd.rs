@@ -401,7 +401,16 @@ impl ExtPrivKey {
     }
 
     /// Account key at `m/44'/coin'/account'` (coin from [`Network::slip44`]).
+    ///
+    /// `account` is the plain account number; this hardens it. A value that is
+    /// already `>= HARDENED` returns [`Error::HardenedIndex`]: OR-ing the bit
+    /// into it would be a no-op, so account `2^31 + n` would silently derive
+    /// account `n` — and the number a device shows would not be the account
+    /// whose coins it spends.
     pub fn account_key(&self, secp: &Secp256k1<All>, account: u32) -> Result<Self, Error> {
+        if account >= HARDENED {
+            return Err(Error::HardenedIndex);
+        }
         self.derive_path(
             secp,
             &[
@@ -522,8 +531,11 @@ impl ExtPrivKey {
                 zeros_stripped: false,
             })
         })();
-        // The decoded key-data slot held the raw secret; wipe it either way.
+        // The decoded key-data slot held the raw secret; wipe it either way. The
+        // chain code too: `ExtPrivKey`'s own `Drop` treats it as secret, and on
+        // success this local is a second copy of the one just moved into it.
         raw.key_data.zeroize();
+        raw.chain_code.zeroize();
         result
     }
 }

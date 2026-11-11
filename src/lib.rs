@@ -72,7 +72,8 @@ pub enum Error {
     HardenedFromPublic,
     /// A hardened index was supplied where only a non-hardened one is meaningful
     /// — a `branch`/`index` below an account key, which a watch-only companion
-    /// holding the account `dpub` must be able to reproduce.
+    /// holding the account `dpub` must be able to reproduce, or an account
+    /// number that `account_key` would harden itself.
     HardenedIndex,
     /// The airgap package was built against a different account key than the one
     /// supplied (its `account_fp` does not match). A diagnostic, not a security

@@ -47,21 +47,32 @@ pub const MAX_BASE58_LEN: usize = 128;
 /// Decode and verify a base58check string, returning `(2-byte prefix, payload)`.
 ///
 /// Rejects anything longer than [`MAX_BASE58_LEN`] before decoding.
+///
+/// The decode buffer is wiped on every exit. This decodes whatever it is handed,
+/// and a `dprv…` pasted where an address belongs is valid base58check: all 82
+/// bytes, raw secret included, decode and pass the checksum before any caller
+/// gets to look at the prefix. The returned payload is the caller's to wipe if it
+/// turns out not to be what was expected.
 pub fn check_decode(s: &str) -> Result<([u8; 2], Vec<u8>), Error> {
+    use zeroize::Zeroize;
     if s.len() > MAX_BASE58_LEN {
         return Err(Error::Parse);
     }
-    let raw = bs58::decode(s).into_vec().map_err(|_| Error::Base58)?;
-    if raw.len() < 6 {
-        return Err(Error::Parse);
-    }
-    let (body, cksum) = raw.split_at(raw.len() - 4);
-    let expect = blake256::sum256d(body);
-    if expect[..4] != *cksum {
-        return Err(Error::BadChecksum);
-    }
-    let prefix = [body[0], body[1]];
-    Ok((prefix, body[2..].to_vec()))
+    let mut raw = bs58::decode(s).into_vec().map_err(|_| Error::Base58)?;
+    let result = (|| {
+        if raw.len() < 6 {
+            return Err(Error::Parse);
+        }
+        let (body, cksum) = raw.split_at(raw.len() - 4);
+        let expect = blake256::sum256d(body);
+        if expect[..4] != *cksum {
+            return Err(Error::BadChecksum);
+        }
+        let prefix = [body[0], body[1]];
+        Ok((prefix, body[2..].to_vec()))
+    })();
+    raw.zeroize();
+    result
 }
 
 #[cfg(test)]

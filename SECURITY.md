@@ -40,7 +40,9 @@ existing `Cargo.lock`; the advisory is what reaches those builds.
 
 `ExtPrivKey` secrets and chain codes, and BIP39 mnemonics, are overwritten on
 drop. BIP32 HMAC outputs, the BIP39 seed this crate expands, and the buffers
-used to serialize and parse `dprv` strings are overwritten once used. The
+used to serialize and parse `dprv` strings are overwritten once used, as are
+the buffers `Address::decode` uses, which a `dprv` pasted in place of an
+address also passes through. The
 HMAC-SHA512 implementation that processes seeds and parent secrets wipes its
 hash states, block buffer and output on drop, but not temporaries inside its
 own functions, such as the padded key, the inner hash and SHA-512's message

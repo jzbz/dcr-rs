@@ -7,8 +7,24 @@ This library has **not** been independently audited. See [SECURITY.md](SECURITY.
 
 ## Unreleased
 
-Key hygiene. No API or behaviour change: derived keys, addresses and
-serializations are byte-identical to 0.6.2.
+Key hygiene, and one input that was silently misread is now refused. No API
+change: derived keys, addresses and serializations are byte-identical to 0.6.2
+for every input 0.6.2 handled correctly.
+
+- `ExtPrivKey::account_key` returns `Error::HardenedIndex` for an account
+  number at or above 2^31, and `SignRequest::validate` refuses such a package
+  with `InvalidRequest("hardened account number")`. `account_key` hardens the
+  number itself, and OR-ing the bit into one that already had it was a no-op, so
+  account `2^31 + n` derived account `n`: a package naming account 2147483648
+  signed with account 0's keys while a device could display the larger number.
+  The prev_script check still bound every signature to keys the wallet owns.
+- `Address::decode` wipes its decode buffers. A `dprv` pasted where an address
+  belongs is valid base58check, so all 82 bytes, raw secret included, were
+  decoded and copied before the version prefix rejected it, and both copies
+  were freed without clearing. `hashing::check_decode` now wipes its buffer on
+  every exit and `Address::decode` wipes the payload it is handed.
+- `ExtPrivKey::from_base58` wipes the chain code it decoded, as it already did
+  the key bytes.
 
 - HMAC-SHA512 wipes its state on drop. The hashes move to the digest 0.11
   family (sha2 0.11, hmac 0.13, ripemd 0.2) with their `zeroize` features on.

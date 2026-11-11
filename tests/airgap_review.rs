@@ -803,8 +803,11 @@ fn validate_refuses_duplicate_inputs_and_oversized_packages() {
     req.inputs.push(second);
     req.validate().expect("distinct outpoints are fine");
 
-    // More inputs than MAX_INPUTS: refused before any derivation work.
-    let mut req = basic_request(foreign_script(0x11), outputs);
+    // More inputs than MAX_INPUTS: refused before any derivation work. The
+    // message is checked, not just the variant: this package is also far over
+    // the fee ceiling and its prev_index values run past the funding tx, so a
+    // bare `InvalidRequest(_)` would still pass with the size gate deleted.
+    let mut req = basic_request(foreign_script(0x11), outputs.clone());
     let template = req.inputs[0].clone();
     req.inputs = (0..=dcr_rs::airgap::MAX_INPUTS as u32)
         .map(|i| {
@@ -813,7 +816,51 @@ fn validate_refuses_duplicate_inputs_and_oversized_packages() {
             input
         })
         .collect();
-    assert!(matches!(req.validate(), Err(Error::InvalidRequest(_))));
+    assert_too_many(req.validate());
+
+    // More outputs than MAX_OUTPUTS, likewise.
+    let mut req = basic_request(foreign_script(0x11), outputs.clone());
+    req.outputs = vec![outputs[0].clone(); dcr_rs::airgap::MAX_OUTPUTS + 1];
+    assert_too_many(req.validate());
+}
+
+fn assert_too_many(result: Result<(), Error>) {
+    match result {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("too many inputs or outputs"),
+            "must fail on the size gate, not something else: {msg}"
+        ),
+        other => panic!("expected size-gate refusal, got {other:?}"),
+    }
+}
+
+/// `account_key` hardens the account number itself and refuses one already
+/// carrying the bit; `validate` refuses it too, so the display path cannot show
+/// an account the signer will not sign for.
+#[test]
+fn validate_rejects_hardened_account_number() {
+    let outputs = vec![OutputMeta {
+        value: 90_000,
+        version: 0,
+        pk_script: foreign_script(0xee),
+        is_change: false,
+        branch: None,
+        index: None,
+    }];
+    let mut req = basic_request(foreign_script(0x11), outputs);
+    req.validate().expect("account 0 is fine");
+    req.account = dcr_rs::hd::HARDENED;
+    match req.validate() {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("hardened account"),
+            "must fail on the account number, not something else: {msg}"
+        ),
+        other => panic!("expected hardened-account refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        sign_request(&Secp256k1::new(), &master(), &req),
+        Err(Error::InvalidRequest(_))
+    ));
 }
 
 #[test]
@@ -931,7 +978,7 @@ fn validate_enforces_the_format_version_gate() {
         foreign_script(0xaa),
         vec![recipient(90_000, foreign_script(0xbb))],
     );
-    req.validate().expect("version 2 package is fine");
+    req.validate().expect("a FORMAT_VERSION package is fine");
 
     for bad in [0, 1, FORMAT_VERSION + 1] {
         req.format_version = bad;

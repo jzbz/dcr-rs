@@ -193,7 +193,7 @@ pub struct OutputMeta {
     /// "provably not ours" and "not found inside the scan window".
     #[n(3)]
     pub is_change: bool,
-    /// REQUIRED at format version 2 for change outputs, absent otherwise: the
+    /// REQUIRED for change outputs (since format version 2), absent otherwise: the
     /// branch of the key that owns this output.
     ///
     /// Lets the device prove ownership with one derivation instead of scanning a
@@ -231,10 +231,10 @@ pub struct SignRequest {
     /// Outputs of the transaction.
     #[n(6)]
     pub outputs: Vec<OutputMeta>,
-    /// OPTIONAL (additive; the format stays v1 — 7-element packages decode
-    /// with `None`): BIP32 fingerprint of the ACCOUNT key this request was
-    /// built against (first 4 bytes of hash160 of the account's compressed
-    /// pubkey). Lets a device detect "wrong wallet open" with a friendly
+    /// OPTIONAL (added without a format bump, back at version 1; a package that
+    /// omits it decodes with `None`): BIP32 fingerprint of the ACCOUNT key this
+    /// request was built against (first 4 bytes of hash160 of the account's
+    /// compressed pubkey). Lets a device detect "wrong wallet open" with a friendly
     /// message instead of a late [`Error::ScriptMismatch`]. Never required;
     /// never a security control — the prev_script re-derivation remains the
     /// fund protector.
@@ -532,6 +532,12 @@ impl SignRequest {
         // network will not mine, with nothing on screen to explain why.
         if self.tx_version != 1 {
             return Err(Error::InvalidRequest("unsupported transaction version"));
+        }
+        // `account_key` refuses this too, but only the signer reaches it. Here it
+        // also stops the display path from showing an account number the signer
+        // would never sign for.
+        if self.account >= crate::hd::HARDENED {
+            return Err(Error::InvalidRequest("hardened account number"));
         }
         for i in &self.inputs {
             if i.value_in <= 0 {

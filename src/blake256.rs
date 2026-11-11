@@ -253,7 +253,8 @@ pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
     st.finalize()
 }
 
-/// `blake256(blake256(x))` — used by the base58check checksum and TxHash.
+/// `blake256(blake256(x))` — used by the base58check checksum. Not by the txid:
+/// [`crate::tx::MsgTx::tx_hash`] is a single `blake256` over the prefix.
 pub fn sum256d(data: &[u8]) -> [u8; OUT_LEN] {
     sum256(&sum256(data))
 }

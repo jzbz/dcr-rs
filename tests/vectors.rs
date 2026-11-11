@@ -465,6 +465,26 @@ fn address_key_rejects_hardened_components() {
     assert_eq!(priv_key.compressed_pubkey(&secp), want);
 }
 
+/// `account_key` hardens the account number itself, so one that already carries
+/// the hardened bit must be refused. OR-ing the bit in again used to be a no-op,
+/// which made account `2^31` derive account `0'` verbatim.
+#[test]
+fn account_key_rejects_hardened_account_numbers() {
+    let secp = Secp256k1::new();
+    let seed = hex::decode(BIP32_VEC1_SEED).unwrap();
+    let m = ExtPrivKey::master_from_seed(&seed, Network::Mainnet).unwrap();
+
+    for account in [HARDENED, HARDENED + 1, u32::MAX] {
+        assert_eq!(
+            m.account_key(&secp, account).err(),
+            Some(Error::HardenedIndex),
+            "account {account:#x}"
+        );
+    }
+    // The highest non-hardened account number still derives.
+    assert!(m.account_key(&secp, HARDENED - 1).is_ok());
+}
+
 /// `Address::decode` reports whichever network the prefix names, and
 /// `pk_script` is network-blind, so a caller that already knows its network
 /// should use `decode_for` and get a refusal rather than a valid payment script

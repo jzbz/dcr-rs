@@ -203,7 +203,8 @@ fn parse_prefix_reproduces_the_mainnet_txid() {
 /// The prefix half of a SigHashAll sighash is the transaction's txid, is
 /// independent of which input is signed, and is unaffected by signature scripts
 /// (those live in the witness). That is what lets it be hoisted out of the
-/// signing loop, turning O(N²) work into O(N).
+/// signing loop. Signing all N inputs stays O(N²), since the witness half still
+/// covers every input, but with a far smaller constant.
 ///
 /// Checked against the real mainnet fixture, whose inputs already carry their
 /// signature scripts — the case where a stale cache would show up.
