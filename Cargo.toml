@@ -7,7 +7,7 @@
 
 [package]
 name = "dcr-rs"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 # Set by the dependency floor, not by this crate's own source: zeroize 1.9,
 # zeroize_derive 1.5 and the digest 0.11 hashes (sha2 0.11, hmac 0.13,

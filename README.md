@@ -107,7 +107,7 @@ To depend on the signed tag directly instead:
 
 ```toml
 [dependencies]
-dcr-rs = { git = "https://github.com/jzbz/dcr-rs", tag = "v0.6.2" }
+dcr-rs = { git = "https://github.com/jzbz/dcr-rs", tag = "v0.6.3" }
 ```
 
 Use one source per dependency graph. A git `dcr-rs` and a registry `dcr-rs` are

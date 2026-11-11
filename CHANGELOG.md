@@ -5,7 +5,7 @@ Notable changes per release. Dates are release dates; for versions before
 
 This library has **not** been independently audited. See [SECURITY.md](SECURITY.md).
 
-## Unreleased
+## 0.6.3 — 2026-11-10
 
 Key hygiene, and one input that was silently misread is now refused. No API
 change: derived keys, addresses and serializations are byte-identical to 0.6.2
