@@ -736,12 +736,17 @@ fn parse_ext_key(s: &str) -> Result<RawExtKey, Error> {
     if s.len() > crate::hashing::MAX_BASE58_LEN {
         return Err(Error::Parse);
     }
-    let mut raw = bs58::decode(s).into_vec().map_err(|_| Error::Base58)?;
-    // For a dprv this Vec holds the raw secret, so *every* exit has to wipe it.
-    // The checks below therefore run inside a closure: written as early returns
-    // they fell out of the function before reaching the wipe, leaving a decoded
-    // secret in freed heap whenever the length or checksum was wrong.
+    // Decoded into a buffer owned here, which `decode_base58` wipes itself when
+    // the string is not valid base58; `bs58` would otherwise free its own
+    // buffer with a partial decode of the secret still in it.
+    let mut buf = [0u8; crate::hashing::MAX_BASE58_LEN];
+    let len = crate::hashing::decode_base58(s, &mut buf)?;
+    // For a dprv this buffer holds the raw secret, so *every* exit has to wipe
+    // it. The checks below therefore run inside a closure: written as early
+    // returns they fell out of the function before reaching the wipe, leaving
+    // a decoded secret behind whenever the length or checksum was wrong.
     let key = (|| {
+        let raw = &buf[..len];
         if raw.len() != 82 {
             return Err(Error::Parse);
         }
@@ -758,7 +763,7 @@ fn parse_ext_key(s: &str) -> Result<RawExtKey, Error> {
             key_data: body[45..78].try_into().unwrap(),
         })
     })();
-    raw.zeroize();
+    buf.zeroize();
     key
 }
 

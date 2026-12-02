@@ -44,22 +44,48 @@ pub fn check_encode(payload: &[u8], prefix: [u8; 2]) -> String {
 /// address is ~35 characters and the longest, an 82-byte extended key, is 112.
 pub const MAX_BASE58_LEN: usize = 128;
 
+/// Base58-decode `s` into `buf`, returning how many bytes were written.
+///
+/// The buffer is the caller's rather than one `bs58` allocates, so that a
+/// decode which fails part-way leaves nothing behind. `bs58`'s `into_vec` drops
+/// its own buffer as it is when it meets a character outside the alphabet, and
+/// by then that buffer holds the value of every character before the bad one:
+/// for a `dprv…` with its last character mistyped, the chain code and all but a
+/// few bits of the raw secret. On error `buf` is wiped here; on success it is
+/// the caller's to wipe once the decoded bytes have been used.
+///
+/// `s` must already have passed the [`MAX_BASE58_LEN`] gate. A decode is never
+/// longer than its input, so the buffer cannot then be too small.
+pub(crate) fn decode_base58(s: &str, buf: &mut [u8; MAX_BASE58_LEN]) -> Result<usize, Error> {
+    use zeroize::Zeroize;
+    match bs58::decode(s).onto(&mut buf[..]) {
+        Ok(len) => Ok(len),
+        Err(_) => {
+            buf.zeroize();
+            Err(Error::Base58)
+        }
+    }
+}
+
 /// Decode and verify a base58check string, returning `(2-byte prefix, payload)`.
 ///
 /// Rejects anything longer than [`MAX_BASE58_LEN`] before decoding.
 ///
-/// The decode buffer is wiped on every exit. This decodes whatever it is handed,
-/// and a `dprv…` pasted where an address belongs is valid base58check: all 82
-/// bytes, raw secret included, decode and pass the checksum before any caller
-/// gets to look at the prefix. The returned payload is the caller's to wipe if it
-/// turns out not to be what was expected.
+/// The decode buffer is wiped on every exit, a string that fails to decode
+/// included. This decodes whatever it is handed, and a `dprv…` pasted where an
+/// address belongs is valid base58check: all 82 bytes, raw secret included,
+/// decode and pass the checksum before any caller gets to look at the prefix.
+/// The returned payload is the caller's to wipe if it turns out not to be what
+/// was expected.
 pub fn check_decode(s: &str) -> Result<([u8; 2], Vec<u8>), Error> {
     use zeroize::Zeroize;
     if s.len() > MAX_BASE58_LEN {
         return Err(Error::Parse);
     }
-    let mut raw = bs58::decode(s).into_vec().map_err(|_| Error::Base58)?;
+    let mut buf = [0u8; MAX_BASE58_LEN];
+    let len = decode_base58(s, &mut buf)?;
     let result = (|| {
+        let raw = &buf[..len];
         if raw.len() < 6 {
             return Err(Error::Parse);
         }
@@ -71,7 +97,7 @@ pub fn check_decode(s: &str) -> Result<([u8; 2], Vec<u8>), Error> {
         let prefix = [body[0], body[1]];
         Ok((prefix, body[2..].to_vec()))
     })();
-    raw.zeroize();
+    buf.zeroize();
     result
 }
 
@@ -93,6 +119,29 @@ mod tests {
         let (prefix, payload) = check_decode(&addr).unwrap();
         assert_eq!(prefix, [0x07, 0x3f]);
         assert_eq!(payload, HASH160);
+    }
+
+    /// A string that stops being base58 part-way must leave nothing in the
+    /// caller's buffer: by the bad character it holds the value of everything
+    /// before it. Freed heap is covered by `tests/base58_wipe.rs`; this is the
+    /// buffer itself, which only the helper's own caller can look at.
+    #[test]
+    fn failed_decode_wipes_the_buffer() {
+        let mut buf = [0u8; MAX_BASE58_LEN];
+        // The reference address with its last character replaced by `l`,
+        // which is not in the alphabet.
+        assert_eq!(
+            decode_base58("DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJl", &mut buf),
+            Err(Error::Base58)
+        );
+        assert_eq!(buf, [0u8; MAX_BASE58_LEN]);
+
+        // The intact string decodes into the same buffer: prefix, hash160 and
+        // checksum, 26 bytes.
+        let len = decode_base58("DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJu", &mut buf).unwrap();
+        assert_eq!(len, 26);
+        assert_eq!(&buf[..2], &[0x07, 0x3f]);
+        assert_eq!(&buf[2..22], &HASH160);
     }
 
     #[test]
