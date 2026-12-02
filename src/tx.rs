@@ -268,8 +268,8 @@ impl MsgTx {
         (self.version as u32) | ((ser_type as u32) << 16)
     }
 
-    /// Exact byte length of [`Self::write_prefix_body`], so the serializers and
-    /// the sighash can size their buffers once instead of growing by doubling.
+    /// Exact byte length of [`Self::write_prefix_body`], so the serializers can
+    /// size their buffers once instead of growing by doubling.
     pub(crate) fn prefix_body_size(&self) -> usize {
         varint_size(self.tx_in.len() as u64)
             + self.tx_in.len() * 41

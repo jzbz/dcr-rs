@@ -159,9 +159,10 @@ pub struct InputMeta {
     /// that the txid does not commit to and that say nothing about what the
     /// prevout paid, so transmitting them cost roughly 60% of these bytes for no
     /// verification value. Version 2 sent the full transaction. A full
-    /// serialization is refused here, rather than tolerated, because
-    /// [`MsgTx::parse_prefix`] rejects a serialization-type word that is not
-    /// `TxSerializeNoWitness`.
+    /// serialization is refused here, rather than tolerated, because the prefix
+    /// check in [`SignRequest::verify_prev_txs`] rejects a serialization-type
+    /// word that is not `TxSerializeNoWitness`, the same rule
+    /// [`MsgTx::parse_prefix`] enforces.
     ///
     /// Typed `Option` only for wire mechanics and diagnostics, never as licence to
     /// omit it: minicbor omits a trailing `None`, and keeping the field optional
@@ -787,6 +788,11 @@ impl SignRequest {
     /// the pubkey derived at `branch/index` below the account key. Runs
     /// [`SignRequest::validate`] first, then enforces known branches, the
     /// regular tree, and non-hardened indices.
+    ///
+    /// Change outputs are proven the same way: an output carrying a derivation
+    /// path must be the P2PKH script of the key at that path. So
+    /// [`Error::ScriptMismatch`] can come from an input or from a change
+    /// output.
     pub fn check_owned_inputs(
         &self,
         secp: &Secp256k1<All>,
