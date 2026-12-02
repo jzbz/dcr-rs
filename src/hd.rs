@@ -501,42 +501,37 @@ impl ExtPrivKey {
     /// wallet's hardened descendants, derive it from the seed rather than
     /// restoring it from its `dprv`.
     pub fn from_base58(s: &str) -> Result<Self, Error> {
-        let mut raw = parse_ext_key(s)?;
-        let result = (|| {
-            let network = Network::from_hd_priv_id(raw.version).ok_or(Error::UnknownPrefix)?;
-            // Load-bearing, and not a duplicate of the `SecretKey::from_slice`
-            // below: bytes 1..33 of a compressed pubkey are its X coordinate,
-            // which is a valid scalar with overwhelming probability. Drop this
-            // and a public key parses as a private key whose secret is public
-            // knowledge. dcrd instead reads the type off the key data
-            // (`hdkeychain/extendedkey.go`, `NewKeyFromString`), which is why a
-            // `dpub…` can be a private key over there; `tests/vectors.rs` pins
-            // the two strings.
-            if raw.key_data[0] != 0 {
-                return Err(Error::Parse);
-            }
-            let secret = SecretKey::from_slice(&raw.key_data[1..]).map_err(|_| Error::Parse)?;
-            Ok(ExtPrivKey {
-                network,
-                secret,
-                chain_code: raw.chain_code,
-                depth: raw.depth,
-                parent_fingerprint: raw.parent_fingerprint,
-                child_number: raw.child_number,
-                // An extended key serializes zero-padded to 32 bytes, and dcrd
-                // `NewKeyFromString` stores exactly those bytes — so a key that
-                // was stored stripped comes back unstripped, and its hardened
-                // children change accordingly. Faithful to dcrd, surprising as
-                // it is: serializing and reparsing is not derivation-neutral.
-                zeros_stripped: false,
-            })
-        })();
-        // The decoded key-data slot held the raw secret; wipe it either way. The
-        // chain code too: `ExtPrivKey`'s own `Drop` treats it as secret, and on
-        // success this local is a second copy of the one just moved into it.
-        raw.key_data.zeroize();
-        raw.chain_code.zeroize();
-        result
+        // `RawExtKey`'s Drop wipes both `key_data` and `chain_code` on every
+        // exit, including early error returns and after moving copies into the
+        // returned `ExtPrivKey`.
+        let raw = parse_ext_key(s)?;
+        let network = Network::from_hd_priv_id(raw.version).ok_or(Error::UnknownPrefix)?;
+        // Load-bearing, and not a duplicate of the `SecretKey::from_slice`
+        // below: bytes 1..33 of a compressed pubkey are its X coordinate,
+        // which is a valid scalar with overwhelming probability. Drop this
+        // and a public key parses as a private key whose secret is public
+        // knowledge. dcrd instead reads the type off the key data
+        // (`hdkeychain/extendedkey.go`, `NewKeyFromString`), which is why a
+        // `dpub…` can be a private key over there; `tests/vectors.rs` pins
+        // the two strings.
+        if raw.key_data[0] != 0 {
+            return Err(Error::Parse);
+        }
+        let secret = SecretKey::from_slice(&raw.key_data[1..]).map_err(|_| Error::Parse)?;
+        Ok(ExtPrivKey {
+            network,
+            secret,
+            chain_code: raw.chain_code,
+            depth: raw.depth,
+            parent_fingerprint: raw.parent_fingerprint,
+            child_number: raw.child_number,
+            // An extended key serializes zero-padded to 32 bytes, and dcrd
+            // `NewKeyFromString` stores exactly those bytes — so a key that
+            // was stored stripped comes back unstripped, and its hardened
+            // children change accordingly. Faithful to dcrd, surprising as
+            // it is: serializing and reparsing is not derivation-neutral.
+            zeros_stripped: false,
+        })
     }
 }
 
@@ -654,26 +649,22 @@ impl ExtPubKey {
     /// form, which dcrd accepts under a `dpub…` version and hands back as a
     /// private key. As there, no expected network is passed in.
     pub fn from_base58(s: &str) -> Result<Self, Error> {
-        let mut raw = parse_ext_key(s)?;
-        let result = (|| {
-            let network = Network::from_hd_pub_id(raw.version).ok_or(Error::UnknownPrefix)?;
-            let public_key = PublicKey::from_slice(&raw.key_data).map_err(|_| Error::Parse)?;
-            Ok(ExtPubKey {
-                network,
-                public_key,
-                chain_code: raw.chain_code,
-                depth: raw.depth,
-                parent_fingerprint: raw.parent_fingerprint,
-                child_number: raw.child_number,
-            })
-        })();
-        // Both errors above are raised BY a private key: a `dprv…` fails the
-        // version check, and the 0x00-prefixed private form under a `dpub…`
-        // version fails `PublicKey::from_slice` (the case the doc comment
-        // describes). So the slot holds a raw secret on exactly the paths that
-        // leave early — wipe it either way, as `ExtPrivKey::from_base58` does.
-        raw.key_data.zeroize();
-        result
+        // Both errors below can be raised BY a pasted private key (`dprv…`
+        // fails the version check, and the 0x00-prefixed private form under a
+        // `dpub…` version fails `PublicKey::from_slice`). `RawExtKey`'s Drop
+        // wipes both `key_data` and `chain_code` on every exit, matching
+        // `ExtPrivKey::from_base58`.
+        let raw = parse_ext_key(s)?;
+        let network = Network::from_hd_pub_id(raw.version).ok_or(Error::UnknownPrefix)?;
+        let public_key = PublicKey::from_slice(&raw.key_data).map_err(|_| Error::Parse)?;
+        Ok(ExtPubKey {
+            network,
+            public_key,
+            chain_code: raw.chain_code,
+            depth: raw.depth,
+            parent_fingerprint: raw.parent_fingerprint,
+            child_number: raw.child_number,
+        })
     }
 }
 
@@ -723,6 +714,19 @@ struct RawExtKey {
     child_number: u32,
     chain_code: [u8; 32],
     key_data: [u8; 33],
+}
+
+impl RawExtKey {
+    fn wipe(&mut self) {
+        self.key_data.zeroize();
+        self.chain_code.zeroize();
+    }
+}
+
+impl Drop for RawExtKey {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 fn parse_ext_key(s: &str) -> Result<RawExtKey, Error> {
@@ -796,5 +800,20 @@ mod tests {
         let mut secret = SecretKey::from_slice(&[0x11u8; 32]).unwrap();
         secret.non_secure_erase();
         assert_eq!(secret.secret_bytes(), [0x01u8; 32]);
+    }
+
+    #[test]
+    fn raw_ext_key_wipe_clears_key_data_and_chain_code() {
+        let mut raw = RawExtKey {
+            version: [0; 4],
+            depth: 0,
+            parent_fingerprint: [0; 4],
+            child_number: 0,
+            chain_code: [0xaa; 32],
+            key_data: [0xbb; 33],
+        };
+        raw.wipe();
+        assert_eq!(raw.chain_code, [0u8; 32]);
+        assert_eq!(raw.key_data, [0u8; 33]);
     }
 }
