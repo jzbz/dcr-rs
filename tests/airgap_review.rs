@@ -489,7 +489,8 @@ fn check_owned_inputs_accepts_our_own_and_rejects_tampering() {
         Err(Error::ScriptMismatch)
     );
 
-    // Stake-tree input, unknown branch, absurd fee: all structurally invalid.
+    // Stake-tree input, unknown branch, outputs exceeding inputs: all
+    // structurally invalid.
     let mut bad = basic_request(script0.clone(), outputs.clone());
     bad.inputs[0].tree = 1;
     assert!(matches!(
@@ -1524,4 +1525,132 @@ fn verify_prev_txs_refuses_non_v0_funding_output() {
         sign_request(&secp, &m, &req),
         Err(Error::InvalidRequest(msg)) if msg.contains("script version")
     ));
+}
+
+/// The structural rules of `validate` that nothing else enforces, each broken on
+/// its own in a package that is otherwise valid, and each matched on its exact
+/// message.
+///
+/// None of these had a test: every one could be deleted from `validate` with
+/// the whole suite still passing. Unlike an unknown branch or a hardened index,
+/// which derivation refuses a second time, nothing after `validate` looks at the
+/// transaction version, an output's script version, the sign of an amount, or
+/// whether a path is half-present. Matching the message rather than the variant
+/// is what makes each case fail when its own rule goes missing, since a broken
+/// package usually trips some later rule as well.
+#[test]
+fn validate_refuses_each_structural_rule_by_name() {
+    let valid = || {
+        basic_request(
+            foreign_script(0x11),
+            vec![recipient(99_000, foreign_script(0xcc))],
+        )
+    };
+    valid().validate().expect("the unbroken fixture validates");
+
+    let refused = |req: SignRequest, want: &str| match req.validate() {
+        Err(Error::InvalidRequest(msg)) => assert_eq!(msg, want),
+        other => panic!("expected InvalidRequest({want:?}), got {other:?}"),
+    };
+
+    // Nothing to spend, and nothing to pay.
+    let mut req = valid();
+    req.inputs.clear();
+    refused(req, "transaction has no inputs or outputs");
+    let mut req = valid();
+    req.outputs.clear();
+    refused(req, "transaction has no inputs or outputs");
+
+    // Only version 1 is signed. `ReviewSummary::has_nonfinal_sequence` leans on
+    // this: from version 2 on, dcrd gives the sequence numbers a meaning the
+    // summary does not show.
+    for version in [0, 2, 3] {
+        let mut req = valid();
+        req.tx_version = version;
+        refused(req, "unsupported transaction version");
+    }
+
+    // An input worth nothing, or less.
+    for value_in in [0, -1] {
+        let mut req = valid();
+        req.inputs[0].value_in = value_in;
+        refused(req, "non-positive input amount");
+    }
+
+    // A negative output. Zero is allowed; only the sign is refused.
+    let mut req = valid();
+    req.outputs[0].value = -1;
+    refused(req, "negative output amount");
+
+    // A script version the network would never mine.
+    let mut req = valid();
+    req.outputs[0].version = 1;
+    refused(req, "unsupported output script version");
+
+    // Half a derivation path, either half.
+    let mut req = valid();
+    req.outputs[0].branch = Some(BRANCH_INTERNAL);
+    refused(
+        req,
+        "output branch and index must both be present or both absent",
+    );
+    let mut req = valid();
+    req.outputs[0].index = Some(0);
+    refused(
+        req,
+        "output branch and index must both be present or both absent",
+    );
+}
+
+/// The fee ceiling, on both of its edges.
+///
+/// A fee is refused only when it is above `FEE_ALWAYS_ALLOWED_ATOMS` AND more
+/// than `1 / MAX_FEE_FRACTION_DIVISOR` of the inputs. Both comparisons are
+/// strict, and each boundary below sits exactly on one of them, so loosening or
+/// tightening either by a single atom fails a case here. The funding
+/// transaction always pays exactly `value_in`, so the fee rule is the only one
+/// that can fire.
+#[test]
+fn validate_fee_ceiling_boundaries() {
+    use dcr_rs::airgap::{FEE_ALWAYS_ALLOWED_ATOMS, MAX_FEE_FRACTION_DIVISOR};
+
+    let with_fee = |value_in: i64, fee: i64| {
+        let script = foreign_script(0x11);
+        let (prev_hash, prev_prefix) = funding_for(value_in, &script);
+        let mut req = basic_request(
+            script,
+            vec![recipient(value_in - fee, foreign_script(0xcc))],
+        );
+        req.inputs[0].value_in = value_in;
+        req.inputs[0].prev_hash = prev_hash;
+        req.inputs[0].prev_tx_prefix = Some(prev_prefix);
+        req
+    };
+    let refused = |req: SignRequest| match req.validate() {
+        Err(Error::InvalidRequest(msg)) => assert_eq!(msg, "fee is implausibly large"),
+        other => panic!("expected the fee ceiling to refuse, got {other:?}"),
+    };
+
+    // At the always-allowed amount the proportion does not matter: here the
+    // fee is the whole input, as when sweeping dust.
+    with_fee(FEE_ALWAYS_ALLOWED_ATOMS, FEE_ALWAYS_ALLOWED_ATOMS)
+        .validate()
+        .expect("a fee of exactly FEE_ALWAYS_ALLOWED_ATOMS is allowed at any share");
+
+    // One atom above it, the same shape is refused.
+    refused(with_fee(
+        FEE_ALWAYS_ALLOWED_ATOMS + 1,
+        FEE_ALWAYS_ALLOWED_ATOMS + 1,
+    ));
+
+    // Above the always-allowed amount, exactly one part in
+    // MAX_FEE_FRACTION_DIVISOR of the inputs is still allowed...
+    let fee = 2 * FEE_ALWAYS_ALLOWED_ATOMS;
+    let value_in = fee * MAX_FEE_FRACTION_DIVISOR;
+    with_fee(value_in, fee)
+        .validate()
+        .expect("a fee of exactly 1/MAX_FEE_FRACTION_DIVISOR of the inputs is allowed");
+
+    // ...and one atom more is not.
+    refused(with_fee(value_in, fee + 1));
 }
