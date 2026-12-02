@@ -115,18 +115,52 @@ pub struct MsgTx {
 
 /// Append a dcrd-compatible compact-size varint.
 pub fn put_varint(out: &mut Vec<u8>, val: u64) {
-    if val < 0xfd {
-        out.push(val as u8);
-    } else if val <= 0xffff {
-        out.push(0xfd);
-        out.extend_from_slice(&(val as u16).to_le_bytes());
-    } else if val <= 0xffff_ffff {
-        out.push(0xfe);
-        out.extend_from_slice(&(val as u32).to_le_bytes());
-    } else {
-        out.push(0xff);
-        out.extend_from_slice(&val.to_le_bytes());
+    write_varint_to(out, val);
+}
+
+trait ByteSink {
+    fn write_byte(&mut self, b: u8);
+    fn write_bytes(&mut self, s: &[u8]);
+}
+
+impl ByteSink for Vec<u8> {
+    fn write_byte(&mut self, b: u8) {
+        self.push(b);
     }
+
+    fn write_bytes(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+}
+
+impl ByteSink for crate::blake256::Blake256 {
+    fn write_byte(&mut self, b: u8) {
+        self.update(core::slice::from_ref(&b));
+    }
+
+    fn write_bytes(&mut self, s: &[u8]) {
+        self.update(s);
+    }
+}
+
+fn write_varint_to<S: ByteSink>(out: &mut S, val: u64) {
+    if val < 0xfd {
+        out.write_byte(val as u8);
+    } else if val <= 0xffff {
+        out.write_byte(0xfd);
+        out.write_bytes(&(val as u16).to_le_bytes());
+    } else if val <= 0xffff_ffff {
+        out.write_byte(0xfe);
+        out.write_bytes(&(val as u32).to_le_bytes());
+    } else {
+        out.write_byte(0xff);
+        out.write_bytes(&val.to_le_bytes());
+    }
+}
+
+/// Feed a dcrd-compatible compact-size varint directly into a BLAKE-256 hasher.
+pub(crate) fn update_varint(h: &mut crate::blake256::Blake256, val: u64) {
+    write_varint_to(h, val);
 }
 
 /// Number of bytes [`put_varint`] writes for `val`.
@@ -264,23 +298,27 @@ impl MsgTx {
                 .sum::<usize>()
     }
 
-    fn write_prefix_body(&self, o: &mut Vec<u8>) {
-        put_varint(o, self.tx_in.len() as u64);
+    fn write_prefix_body_to<S: ByteSink>(&self, o: &mut S) {
+        write_varint_to(o, self.tx_in.len() as u64);
         for ti in &self.tx_in {
-            o.extend_from_slice(&ti.previous_outpoint.hash);
-            o.extend_from_slice(&ti.previous_outpoint.index.to_le_bytes());
-            o.push(ti.previous_outpoint.tree);
-            o.extend_from_slice(&ti.sequence.to_le_bytes());
+            o.write_bytes(&ti.previous_outpoint.hash);
+            o.write_bytes(&ti.previous_outpoint.index.to_le_bytes());
+            o.write_byte(ti.previous_outpoint.tree);
+            o.write_bytes(&ti.sequence.to_le_bytes());
         }
-        put_varint(o, self.tx_out.len() as u64);
+        write_varint_to(o, self.tx_out.len() as u64);
         for to in &self.tx_out {
-            o.extend_from_slice(&(to.value as u64).to_le_bytes());
-            o.extend_from_slice(&to.version.to_le_bytes());
-            put_varint(o, to.pk_script.len() as u64);
-            o.extend_from_slice(&to.pk_script);
+            o.write_bytes(&(to.value as u64).to_le_bytes());
+            o.write_bytes(&to.version.to_le_bytes());
+            write_varint_to(o, to.pk_script.len() as u64);
+            o.write_bytes(&to.pk_script);
         }
-        o.extend_from_slice(&self.lock_time.to_le_bytes());
-        o.extend_from_slice(&self.expiry.to_le_bytes());
+        o.write_bytes(&self.lock_time.to_le_bytes());
+        o.write_bytes(&self.expiry.to_le_bytes());
+    }
+
+    fn write_prefix_body(&self, o: &mut Vec<u8>) {
+        self.write_prefix_body_to(o);
     }
 
     fn write_witness_body(&self, o: &mut Vec<u8>) {
@@ -323,7 +361,10 @@ impl MsgTx {
     /// TxHash (txid) = blake256 of the prefix serialization, in internal byte
     /// order. Reverse it for the display/RPC form.
     pub fn tx_hash(&self) -> [u8; 32] {
-        crate::blake256::sum256(&self.serialize_prefix())
+        let mut h = crate::blake256::Blake256::new();
+        h.update(&self.ser_version(SER_NO_WITNESS).to_le_bytes());
+        self.write_prefix_body_to(&mut h);
+        h.finalize()
     }
 
     /// Parse a full (prefix+witness) Decred transaction.

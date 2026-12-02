@@ -13,16 +13,25 @@
 //! 25-byte DUP HASH160 … CHECKSIG script). Only SigHashAll is implemented —
 //! a send/receive wallet never needs the other modes.
 
-use alloc::vec::Vec;
-
-use crate::blake256;
-use crate::tx::{put_varint, varint_size, MsgTx};
+use crate::blake256::{self, Blake256};
+use crate::tx::{update_varint, MsgTx};
 use crate::Error;
 
 /// The SigHashAll hash-type word.
 pub const SIGHASH_ALL: u32 = 0x1;
 
 const SIGHASH_SERIALIZE_WITNESS: u32 = 3;
+
+fn feed_zeros(h: &mut Blake256, mut count: usize) {
+    const ZEROS: [u8; 64] = [0u8; 64];
+    while count >= ZEROS.len() {
+        h.update(&ZEROS);
+        count -= ZEROS.len();
+    }
+    if count > 0 {
+        h.update(&ZEROS[..count]);
+    }
+}
 
 /// The prefix half of the SigHashAll signature hash.
 ///
@@ -72,24 +81,15 @@ pub fn signature_hash_all_cached(
 
     // ---- witness hash (commits sign_script for idx, empty for the rest) ----
     let n_in = tx.tx_in.len();
-    let mut witness = Vec::with_capacity(
-        4 + varint_size(n_in as u64)
-            + (n_in - 1)
-            + varint_size(sign_script.len() as u64)
-            + sign_script.len(),
-    );
+    let mut h = Blake256::new();
     let wver = (tx.version as u32) | (SIGHASH_SERIALIZE_WITNESS << 16);
-    witness.extend_from_slice(&wver.to_le_bytes());
-    put_varint(&mut witness, n_in as u64);
-    for i in 0..n_in {
-        if i == idx {
-            put_varint(&mut witness, sign_script.len() as u64);
-            witness.extend_from_slice(sign_script);
-        } else {
-            put_varint(&mut witness, 0);
-        }
-    }
-    let witness_hash = blake256::sum256(&witness);
+    h.update(&wver.to_le_bytes());
+    update_varint(&mut h, n_in as u64);
+    feed_zeros(&mut h, idx);
+    update_varint(&mut h, sign_script.len() as u64);
+    h.update(sign_script);
+    feed_zeros(&mut h, n_in - 1 - idx);
+    let witness_hash = h.finalize();
 
     // ---- final hash ----
     let mut buf = [0u8; 4 + 64];

@@ -242,3 +242,73 @@ fn cached_prefix_hash_matches_the_uncached_sighash() {
     // An out-of-range index is still refused on the cached path.
     assert!(signature_hash_all_cached(&tx, 99, &[], &prefix).is_err());
 }
+
+/// Streaming `tx_hash` and `signature_hash_all_cached` must agree bit-for-bit
+/// with one-shot serialization across the 64-byte zero-chunk boundaries used
+/// for empty witness scripts.
+#[test]
+fn streaming_tx_hash_and_sighash_match_one_shot_across_chunk_boundaries() {
+    use dcr_rs::blake256;
+    use dcr_rs::sighash::{prefix_hash_all, signature_hash_all_cached, SIGHASH_ALL};
+    use dcr_rs::tx::{
+        put_varint, OutPoint, TxIn, TxOut, MAX_TX_IN_SEQUENCE, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX,
+    };
+
+    let n_in = 150usize;
+    let tx = MsgTx {
+        version: 1,
+        tx_in: (0..n_in)
+            .map(|i| TxIn {
+                previous_outpoint: OutPoint {
+                    hash: [i as u8; 32],
+                    index: i as u32,
+                    tree: 0,
+                },
+                sequence: MAX_TX_IN_SEQUENCE,
+                value_in: 100_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            })
+            .collect(),
+        tx_out: vec![TxOut {
+            value: 14_990_000,
+            version: 0,
+            pk_script: hex::decode(PREVOUT_SCRIPTS[0]).unwrap(),
+        }],
+        lock_time: 7,
+        expiry: 99,
+    };
+
+    let prefix_hash = prefix_hash_all(&tx);
+    assert_eq!(prefix_hash, blake256::sum256(&tx.serialize_prefix()));
+
+    let script = hex::decode(PREVOUT_SCRIPTS[1]).unwrap();
+    for idx in [0, 1, 63, 64, 65, 127, 128, n_in - 1] {
+        // Independent one-shot witness buffer construction.
+        let mut witness = Vec::new();
+        let wver = (tx.version as u32) | (3u32 << 16);
+        witness.extend_from_slice(&wver.to_le_bytes());
+        put_varint(&mut witness, n_in as u64);
+        for i in 0..n_in {
+            if i == idx {
+                put_varint(&mut witness, script.len() as u64);
+                witness.extend_from_slice(&script);
+            } else {
+                put_varint(&mut witness, 0);
+            }
+        }
+        let witness_hash = blake256::sum256(&witness);
+        let mut final_buf = [0u8; 68];
+        final_buf[..4].copy_from_slice(&SIGHASH_ALL.to_le_bytes());
+        final_buf[4..36].copy_from_slice(&prefix_hash);
+        final_buf[36..].copy_from_slice(&witness_hash);
+        let want = blake256::sum256(&final_buf);
+
+        assert_eq!(
+            signature_hash_all_cached(&tx, idx, &script, &prefix_hash).unwrap(),
+            want,
+            "sighash mismatch at input {idx}"
+        );
+    }
+}
