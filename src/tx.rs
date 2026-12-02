@@ -76,6 +76,15 @@ pub struct TxIn {
     pub signature_script: Vec<u8>,
 }
 
+/// Borrowed view of a single transaction output inside a raw prefix buffer.
+#[cfg(any(feature = "airgap", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TxOutRef<'a> {
+    pub value: i64,
+    pub version: u16,
+    pub pk_script: &'a [u8],
+}
+
 /// A transaction output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxOut {
@@ -454,5 +463,151 @@ impl MsgTx {
             lock_time,
             expiry,
         })
+    }
+
+    /// Validate a prefix-only (TxSerializeNoWitness) Decred transaction without
+    /// allocating and return the borrowed output at `out_index`, if that index
+    /// is in range.
+    ///
+    /// Enforces the exact same wire format rules as [`Self::parse_prefix`]
+    /// (serialization type, canonical varints, remaining-byte count bounds,
+    /// lock_time/expiry, and no trailing bytes) in O(1) memory.
+    #[cfg(any(feature = "airgap", test))]
+    pub(crate) fn extract_prefix_output(
+        buf: &[u8],
+        out_index: u32,
+    ) -> Result<Option<TxOutRef<'_>>, Error> {
+        let mut pos = 0usize;
+        let ver_word = read_u32(buf, &mut pos)?;
+        let ser_type = ((ver_word >> 16) & 0xffff) as u16;
+        if ser_type != SER_NO_WITNESS {
+            return Err(Error::Parse);
+        }
+
+        let n_in = read_count(buf, &mut pos, 41)?;
+        let _ = read_bytes(buf, &mut pos, n_in * 41)?;
+
+        let n_out = read_count(buf, &mut pos, 11)?;
+        let target = out_index as usize;
+        let mut found = None;
+        for i in 0..n_out {
+            let value = read_i64(buf, &mut pos)?;
+            let version = read_u16(buf, &mut pos)?;
+            let pk_script = read_var_bytes(buf, &mut pos)?;
+            if i == target {
+                found = Some(TxOutRef {
+                    value,
+                    version,
+                    pk_script,
+                });
+            }
+        }
+
+        let _lock_time = read_u32(buf, &mut pos)?;
+        let _expiry = read_u32(buf, &mut pos)?;
+
+        if pos != buf.len() {
+            return Err(Error::Parse);
+        }
+
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn sample_tx() -> MsgTx {
+        MsgTx {
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_outpoint: OutPoint {
+                        hash: [0x11; 32],
+                        index: 0,
+                        tree: 0,
+                    },
+                    sequence: MAX_TX_IN_SEQUENCE,
+                    value_in: 100_000,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: vec![0xaa; 107],
+                },
+                TxIn {
+                    previous_outpoint: OutPoint {
+                        hash: [0x22; 32],
+                        index: 3,
+                        tree: 0,
+                    },
+                    sequence: 0xffff_fffe,
+                    value_in: 200_000,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: vec![0xbb; 107],
+                },
+            ],
+            tx_out: vec![
+                TxOut {
+                    value: 150_000,
+                    version: 0,
+                    pk_script: vec![0x76, 0xa9, 0x14, 0x01, 0x88, 0xac],
+                },
+                TxOut {
+                    value: 140_000,
+                    version: 1,
+                    pk_script: vec![0xa9, 0x14, 0x02, 0x87],
+                },
+            ],
+            lock_time: 123,
+            expiry: 456,
+        }
+    }
+
+    #[test]
+    fn extract_prefix_output_matches_parse_prefix() {
+        let tx = sample_tx();
+        let prefix = tx.serialize_prefix();
+
+        for idx in 0..4u32 {
+            let parsed = MsgTx::parse_prefix(&prefix).unwrap();
+            let want = parsed.tx_out.get(idx as usize).map(|o| TxOutRef {
+                value: o.value,
+                version: o.version,
+                pk_script: o.pk_script.as_slice(),
+            });
+            assert_eq!(MsgTx::extract_prefix_output(&prefix, idx).unwrap(), want);
+        }
+
+        // Every truncation fails identically to parse_prefix.
+        for cut in 0..prefix.len() {
+            assert_eq!(
+                MsgTx::extract_prefix_output(&prefix[..cut], 0),
+                Err(Error::Parse),
+                "truncation at {cut}"
+            );
+        }
+
+        // Trailing bytes and full serialization are refused.
+        let mut padded = prefix.clone();
+        padded.push(0x00);
+        assert_eq!(MsgTx::extract_prefix_output(&padded, 0), Err(Error::Parse));
+        assert_eq!(
+            MsgTx::extract_prefix_output(&tx.serialize_full(), 0),
+            Err(Error::Parse)
+        );
+
+        // Non-canonical varint after the targeted output still fails (no early exit).
+        let mut bad_after_target = prefix.clone();
+        // Second output's script len byte is near the end: 8 (lock_time+expiry) + 4 (script) + 1 = 13 from end.
+        let second_len_pos = bad_after_target.len() - 8 - 4 - 1;
+        assert_eq!(bad_after_target[second_len_pos], 4);
+        bad_after_target.splice(second_len_pos..=second_len_pos, [0xfd, 0x04, 0x00]);
+        assert_eq!(MsgTx::parse_prefix(&bad_after_target), Err(Error::Parse));
+        assert_eq!(
+            MsgTx::extract_prefix_output(&bad_after_target, 0),
+            Err(Error::Parse)
+        );
     }
 }

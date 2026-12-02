@@ -468,34 +468,29 @@ impl SignRequest {
             let raw = meta.prev_tx_prefix.as_ref().ok_or(Error::InvalidRequest(
                 "format version 3 input without prev_tx_prefix",
             ))?;
-            let funding = MsgTx::parse_prefix(raw)
+            let out = MsgTx::extract_prefix_output(raw, meta.prev_index)
                 .map_err(|_| Error::InvalidRequest("unparseable prev_tx_prefix"))?;
             // `raw` IS serialize_prefix(funding), so hash it where it lies
-            // instead of rebuilding it. parse_prefix accepts only a NoWitness
-            // ser_type, canonical varints, and nothing trailing, so the prefix
-            // encoding of an accepted transaction is unique. Routing through
-            // funding.tx_hash() would allocate and fill a second full-size
-            // buffer for every input on every validate() call, and a normal
-            // flow calls validate() once per entry point. Loosening the parser
-            // later tightens this rather than breaking it: a non-canonical
-            // prefix would simply stop matching its declared txid.
+            // instead of rebuilding it. extract_prefix_output enforces the same
+            // canonical prefix rules as parse_prefix (NoWitness ser_type,
+            // canonical varints, nothing trailing) without allocating a MsgTx
+            // on the heap. Loosening the parser later tightens this rather than
+            // breaking it: a non-canonical prefix would simply stop matching
+            // its declared txid.
             if sum256(raw) != meta.prev_hash {
                 return Err(Error::InvalidRequest(
                     "prev_tx_prefix does not hash to the declared prevout",
                 ));
             }
-            let out = funding
-                .tx_out
-                .get(meta.prev_index as usize)
-                .ok_or(Error::InvalidRequest(
-                    "prev_index past end of prev_tx_prefix",
-                ))?;
+            let out = out.ok_or(Error::InvalidRequest(
+                "prev_index past end of prev_tx_prefix",
+            ))?;
             if out.value != meta.value_in {
                 return Err(Error::InvalidRequest(
                     "declared input amount does not match the funding output",
                 ));
             }
-            if out.pk_script != meta.prev_script {
+            if out.pk_script != meta.prev_script.as_slice() {
                 return Err(Error::InvalidRequest(
                     "declared input script does not match the funding output",
                 ));
