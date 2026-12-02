@@ -485,6 +485,11 @@ impl SignRequest {
             let out = out.ok_or(Error::InvalidRequest(
                 "prev_index past end of prev_tx_prefix",
             ))?;
+            if out.version != 0 {
+                return Err(Error::InvalidRequest(
+                    "unsupported funding output script version",
+                ));
+            }
             if out.value != meta.value_in {
                 return Err(Error::InvalidRequest(
                     "declared input amount does not match the funding output",

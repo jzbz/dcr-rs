@@ -1427,3 +1427,60 @@ fn shared_funder_package_size_is_the_binding_limit() {
         Err(Error::InvalidRequest(m)) if m.contains("too large")
     ));
 }
+
+/// Only script version 0 outputs are standard P2PKH; `verify_prev_txs` (and
+/// therefore `validate` / `review_owned` / `sign_request`) must refuse a
+/// funding output carrying a non-zero script version, mirroring the output-side
+/// script version check in `validate`.
+#[test]
+fn verify_prev_txs_refuses_non_v0_funding_output() {
+    let secp = Secp256k1::new();
+    let m = master();
+    let acct = m.account_key(&secp, 0).unwrap();
+    let key0 = acct.address_key(&secp, BRANCH_EXTERNAL, 0).unwrap();
+    let script0 = p2pkh_script(&hash160(&key0.compressed_pubkey(&secp))).to_vec();
+    let value = 100_000;
+
+    let funding = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_outpoint: OutPoint {
+                hash: [0u8; 32],
+                index: 0xffff_ffff,
+                tree: 0,
+            },
+            sequence: 0xffff_ffff,
+            value_in: value,
+            block_height: 0,
+            block_index: 0xffff_ffff,
+            signature_script: vec![0x00],
+        }],
+        tx_out: vec![TxOut {
+            value,
+            version: 1,
+            pk_script: script0.clone(),
+        }],
+        lock_time: 0,
+        expiry: 0,
+    };
+
+    let mut req = basic_request(script0, vec![recipient(90_000, foreign_script(0xcc))]);
+    req.inputs[0].prev_hash = funding.tx_hash();
+    req.inputs[0].prev_tx_prefix = Some(funding.serialize_prefix());
+
+    match req.verify_prev_txs() {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("script version"),
+            "must reject on funding output script version: {msg}"
+        ),
+        other => panic!("non-v0 funding output must be refused, got {other:?}"),
+    }
+    assert!(matches!(
+        req.validate(),
+        Err(Error::InvalidRequest(msg)) if msg.contains("script version")
+    ));
+    assert!(matches!(
+        sign_request(&secp, &m, &req),
+        Err(Error::InvalidRequest(msg)) if msg.contains("script version")
+    ));
+}
