@@ -579,23 +579,64 @@ fn check_owned_inputs_refuses_hostile_amounts() {
         index: None,
     }];
 
-    // Single amount above max supply.
+    // Single input amount above max supply. Check the specific message: the
+    // fixture's fee and prev_tx_prefix also fail, so a bare InvalidRequest(_)
+    // would still pass with the MAX_ATOMS check deleted.
     let mut bad = basic_request(script0.clone(), outputs.clone());
     bad.inputs[0].value_in = dcr_rs::airgap::MAX_ATOMS + 1;
-    assert!(matches!(
-        bad.check_owned_inputs(&secp, &account),
-        Err(Error::InvalidRequest(_))
-    ));
+    match bad.check_owned_inputs(&secp, &account) {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("input amount exceeds max supply"),
+            "must fail on the input MAX_ATOMS gate, not something else: {msg}"
+        ),
+        other => panic!("expected input MAX_ATOMS refusal, got {other:?}"),
+    }
+
+    // Single output amount above max supply.
+    let mut bad = basic_request(script0.clone(), outputs.clone());
+    bad.outputs[0].value = dcr_rs::airgap::MAX_ATOMS + 1;
+    match bad.check_owned_inputs(&secp, &account) {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("output amount exceeds max supply"),
+            "must fail on the output MAX_ATOMS gate, not something else: {msg}"
+        ),
+        other => panic!("expected output MAX_ATOMS refusal, got {other:?}"),
+    }
+
+    // Summed input total above max supply while every individual amount, the
+    // fee (2 atoms), and the funding transaction are otherwise valid.
+    let half_plus_one = dcr_rs::airgap::MAX_ATOMS / 2 + 1;
+    let (prev_hash, prev_prefix) = funding_two_outputs(half_plus_one, &script0);
+    let mut bad = basic_request(
+        script0.clone(),
+        vec![recipient(dcr_rs::airgap::MAX_ATOMS, foreign_script(0xee))],
+    );
+    bad.inputs[0].value_in = half_plus_one;
+    bad.inputs[0].prev_hash = prev_hash;
+    bad.inputs[0].prev_tx_prefix = Some(prev_prefix);
+    let mut second = bad.inputs[0].clone();
+    second.prev_index = 1;
+    bad.inputs.push(second);
+    match bad.check_owned_inputs(&secp, &account) {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("input total exceeds max supply"),
+            "must fail on the input_total MAX_ATOMS gate, not something else: {msg}"
+        ),
+        other => panic!("expected input_total MAX_ATOMS refusal, got {other:?}"),
+    }
 
     // Two i64::MAX outputs wrap a naive i64 sum to negative, which would
     // sneak past a wrapping fee check; the exact-sum comparison plus the
     // per-amount cap must both refuse.
     let mut bad = basic_request(script0, outputs);
     bad.outputs = alloc_two_huge_outputs();
-    assert!(matches!(
-        bad.check_owned_inputs(&secp, &account),
-        Err(Error::InvalidRequest(_))
-    ));
+    match bad.check_owned_inputs(&secp, &account) {
+        Err(Error::InvalidRequest(msg)) => assert!(
+            msg.contains("output amount exceeds max supply"),
+            "must fail on the output MAX_ATOMS gate, not something else: {msg}"
+        ),
+        other => panic!("expected huge-outputs refusal, got {other:?}"),
+    }
     // The public totals saturate rather than wrapping negative.
     assert_eq!(bad.output_total(), i64::MAX);
 }
