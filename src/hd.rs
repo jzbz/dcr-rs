@@ -693,7 +693,9 @@ fn serialize_ext_key(
     match key {
         KeyData::Private(sk) => {
             data.push(0x00);
-            data.extend_from_slice(&sk.secret_bytes());
+            let mut raw_key = sk.secret_bytes();
+            data.extend_from_slice(&raw_key);
+            raw_key.zeroize();
         }
         KeyData::Public(pk) => data.extend_from_slice(&pk.serialize()),
     }
