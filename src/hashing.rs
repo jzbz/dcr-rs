@@ -58,6 +58,10 @@ pub const MAX_BASE58_LEN: usize = 128;
 /// longer than its input, so the buffer cannot then be too small.
 pub(crate) fn decode_base58(s: &str, buf: &mut [u8; MAX_BASE58_LEN]) -> Result<usize, Error> {
     use zeroize::Zeroize;
+    if s.len() > MAX_BASE58_LEN {
+        buf.zeroize();
+        return Err(Error::Parse);
+    }
     match bs58::decode(s).onto(&mut buf[..]) {
         Ok(len) => Ok(len),
         Err(_) => {
@@ -150,5 +154,13 @@ mod tests {
             check_decode("DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJv"),
             Err(Error::BadChecksum)
         );
+    }
+
+    #[test]
+    fn decode_base58_enforces_max_len_directly() {
+        let mut buf = [0xa5u8; MAX_BASE58_LEN];
+        let oversized = "1".repeat(MAX_BASE58_LEN + 1);
+        assert_eq!(decode_base58(&oversized, &mut buf), Err(Error::Parse));
+        assert_eq!(buf, [0u8; MAX_BASE58_LEN]);
     }
 }

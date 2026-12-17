@@ -379,14 +379,21 @@ impl MsgTx {
 
         // Minimum sizes: prefix input 41 B, output 11 B, witness input 17 B.
         let n_in = read_count(buf, &mut pos, 41)?;
-        let mut inputs: Vec<(OutPoint, u32)> = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
+        let mut tx_in: Vec<TxIn> = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
         for _ in 0..n_in {
             let mut hash = [0u8; 32];
             hash.copy_from_slice(read_bytes(buf, &mut pos, 32)?);
             let index = read_u32(buf, &mut pos)?;
             let tree = *read_bytes(buf, &mut pos, 1)?.first().unwrap();
             let sequence = read_u32(buf, &mut pos)?;
-            inputs.push((OutPoint { hash, index, tree }, sequence));
+            tx_in.push(TxIn {
+                previous_outpoint: OutPoint { hash, index, tree },
+                sequence,
+                value_in: 0,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            });
         }
 
         let n_out = read_count(buf, &mut pos, 11)?;
@@ -410,20 +417,11 @@ impl MsgTx {
         if n_wit != n_in {
             return Err(Error::Parse);
         }
-        let mut tx_in = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
-        for (outpoint, sequence) in inputs {
-            let value_in = read_i64(buf, &mut pos)?;
-            let block_height = read_u32(buf, &mut pos)?;
-            let block_index = read_u32(buf, &mut pos)?;
-            let signature_script = read_var_bytes(buf, &mut pos)?.to_vec();
-            tx_in.push(TxIn {
-                previous_outpoint: outpoint,
-                sequence,
-                value_in,
-                block_height,
-                block_index,
-                signature_script,
-            });
+        for inp in &mut tx_in {
+            inp.value_in = read_i64(buf, &mut pos)?;
+            inp.block_height = read_u32(buf, &mut pos)?;
+            inp.block_index = read_u32(buf, &mut pos)?;
+            inp.signature_script = read_var_bytes(buf, &mut pos)?.to_vec();
         }
 
         // Reject trailing bytes. A signer must not accept a buffer that carries
@@ -650,5 +648,15 @@ mod tests {
             MsgTx::extract_prefix_output(&bad_after_target, 0),
             Err(Error::Parse)
         );
+    }
+
+    #[test]
+    fn tx_hash_commits_to_ser_no_witness_prefix_not_full_serialization() {
+        let tx = sample_tx();
+        assert_eq!(
+            tx.tx_hash(),
+            crate::blake256::sum256(&tx.serialize_prefix())
+        );
+        assert_ne!(tx.tx_hash(), crate::blake256::sum256(&tx.serialize_full()));
     }
 }

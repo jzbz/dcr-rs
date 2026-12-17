@@ -80,7 +80,8 @@
 //! it, so there are no such packages in circulation. The same goes for version 2,
 //! which version 3 supersedes on encoding grounds alone.
 
-use alloc::string::{String, ToString};
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use minicbor::{Decode, Encode};
@@ -465,6 +466,7 @@ impl SignRequest {
     /// Needs no key material, so a caller may run it before asking for a
     /// password.
     pub fn verify_prev_txs(&self) -> Result<(), Error> {
+        let mut verified: Vec<([u8; 32], &[u8])> = Vec::new();
         for meta in &self.inputs {
             let raw = meta.prev_tx_prefix.as_ref().ok_or(Error::InvalidRequest(
                 "format version 3 input without prev_tx_prefix",
@@ -478,10 +480,16 @@ impl SignRequest {
             // on the heap. Loosening the parser later tightens this rather than
             // breaking it: a non-canonical prefix would simply stop matching
             // its declared txid.
-            if sum256(raw) != meta.prev_hash {
-                return Err(Error::InvalidRequest(
-                    "prev_tx_prefix does not hash to the declared prevout",
-                ));
+            let already_verified = verified
+                .iter()
+                .any(|&(h, r)| h == meta.prev_hash && r == raw.as_slice());
+            if !already_verified {
+                if sum256(raw) != meta.prev_hash {
+                    return Err(Error::InvalidRequest(
+                        "prev_tx_prefix does not hash to the declared prevout",
+                    ));
+                }
+                verified.push((meta.prev_hash, raw.as_slice()));
             }
             let out = out.ok_or(Error::InvalidRequest(
                 "prev_index past end of prev_tx_prefix",
@@ -669,12 +677,7 @@ impl SignRequest {
     /// exactly that key's P2PKH script.
     ///
     /// Shared by the review path and the signer so both enforce it identically.
-    fn prove_change_outputs(
-        &self,
-        secp: &Secp256k1<All>,
-        account: &ExtPubKey,
-    ) -> Result<(), Error> {
-        let mut cache = BranchPubCache::new(secp, account);
+    fn prove_change_outputs_with_cache(&self, cache: &mut BranchPubCache<'_>) -> Result<(), Error> {
         for o in &self.outputs {
             if let (Some(branch), Some(index)) = (o.branch, o.index) {
                 if o.pk_script != cache.script_at(branch, index)? {
@@ -683,6 +686,15 @@ impl SignRequest {
             }
         }
         Ok(())
+    }
+
+    fn prove_change_outputs(
+        &self,
+        secp: &Secp256k1<All>,
+        account: &ExtPubKey,
+    ) -> Result<(), Error> {
+        let mut cache = BranchPubCache::new(secp, account);
+        self.prove_change_outputs_with_cache(&mut cache)
     }
 
     /// Prove that every input spends a coin this wallet controls: the claimed
@@ -694,8 +706,7 @@ impl SignRequest {
     /// fee derived from it are sums over these inputs — a foreign input with a
     /// genuine funding transaction would otherwise inflate the total a user is
     /// shown and make an outsized fee look proportionate.
-    fn prove_owned_inputs(&self, secp: &Secp256k1<All>, account: &ExtPubKey) -> Result<(), Error> {
-        let mut cache = BranchPubCache::new(secp, account);
+    fn prove_owned_inputs_with_cache(&self, cache: &mut BranchPubCache<'_>) -> Result<(), Error> {
         for meta in &self.inputs {
             if meta.tree != 0 {
                 return Err(Error::InvalidRequest(
@@ -741,13 +752,14 @@ impl SignRequest {
     ) -> Result<ReviewSummary, Error> {
         self.validate()?;
         self.check_account_fp(account)?;
-        self.prove_owned_inputs(secp, account)?;
-        self.prove_change_outputs(secp, account)?;
+        let mut cache = BranchPubCache::new(secp, account);
+        self.prove_owned_inputs_with_cache(&mut cache)?;
+        self.prove_change_outputs_with_cache(&mut cache)?;
 
         let display = |script: &[u8]| -> String {
             Address::from_script(script, account.network)
                 .map(|a| a.encode())
-                .unwrap_or_else(|| "<non-standard script>".to_string())
+                .unwrap_or_else(|| format!("<non-standard script: {}>", hex_lower(script)))
         };
 
         let mut recipients = Vec::new();
@@ -800,9 +812,20 @@ impl SignRequest {
     ) -> Result<(), Error> {
         self.validate()?;
         self.check_account_fp(account)?;
-        self.prove_owned_inputs(secp, account)?;
-        self.prove_change_outputs(secp, account)
+        let mut cache = BranchPubCache::new(secp, account);
+        self.prove_owned_inputs_with_cache(&mut cache)?;
+        self.prove_change_outputs_with_cache(&mut cache)
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// End-to-end: turn a decoded [`SignRequest`] into a broadcast-ready Decred
@@ -870,8 +893,9 @@ pub fn sign_request(
     // once here. Recomputing it per input made signing O(N²) in the tx size.
     let prefix_hash = prefix_hash_all(&tx);
 
-    // Branch keys, derived at most once each rather than per input.
-    let mut branch_keys: [Option<ExtPrivKey>; 2] = [None, None];
+    // Branch keys + their compressed pubkeys & fingerprints, derived at most
+    // once each rather than repeating parent pubkey derivation per input.
+    let mut branch_keys = [None, None];
 
     // Sign each input. The structural checks duplicate check_owned_inputs on
     // purpose: the signer must refuse out-of-schema derivation paths and
@@ -887,10 +911,16 @@ pub fn sign_request(
             ));
         }
         if branch_keys[slot].is_none() {
-            branch_keys[slot] = Some(account.derive_child(secp, meta.branch)?);
+            let branch_key = account.derive_child(secp, meta.branch)?;
+            let branch_pub = branch_key.compressed_pubkey(secp);
+            let h = hash160(&branch_pub);
+            let branch_fp = [h[0], h[1], h[2], h[3]];
+            branch_keys[slot] = Some((branch_key, branch_pub, branch_fp));
         }
-        let branch_key = branch_keys[slot].as_ref().expect("just populated");
-        let key = branch_key.derive_child(secp, meta.index)?;
+        let (branch_key, branch_pub, branch_fp) =
+            branch_keys[slot].as_ref().expect("just populated");
+        let key =
+            branch_key.derive_child_with_cached_parent(secp, meta.index, branch_pub, *branch_fp)?;
         // sign_p2pkh_input_cached derives the pubkey from the key it signs with
         // and refuses unless prev_script is that pubkey's P2PKH script, so the
         // ScriptMismatch tripwire and the secret/pubkey binding are both enforced

@@ -12,8 +12,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
       - run: cargo test --all-features
       - run: cargo test --no-default-features
       - run: cargo test --no-default-features --features mnemonic
@@ -37,9 +39,10 @@ jobs:
     name: MSRV build (1.85)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: "1.85"
           targets: thumbv7em-none-eabihf
       - run: cargo check --locked --all-targets --all-features
       - run: cargo check --locked --all-targets --no-default-features
@@ -55,13 +58,14 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pinned rather than floating: `-D warnings` on a channel that gains
       # lints every six weeks turns pull requests red for reasons their
       # author did not cause. Bump this deliberately, the way the MSRV is
       # bumped; lint-latest below is what makes the bump visible.
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: "1.97.1"
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-features --all-targets -- -D warnings
@@ -73,9 +77,10 @@ jobs:
     # without blocking anything in the meantime.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: stable
           components: clippy
       - run: cargo clippy --all-features --all-targets -- -D warnings
 
@@ -84,9 +89,10 @@ jobs:
   no-std:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: stable
           targets: thumbv7em-none-eabihf
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
       - run: cargo check --target thumbv7em-none-eabihf --no-default-features --features mnemonic,airgap
@@ -97,8 +103,10 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
       - run: cargo package --locked
 
   # docs.rs builds once per version and never again, so a rustdoc failure
@@ -110,8 +118,10 @@ jobs:
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.97.1"
       - run: cargo doc --no-deps --all-features
       - run: cargo doc --no-deps --no-default-features
       - run: cargo doc --no-deps --no-default-features --features mnemonic

@@ -171,9 +171,11 @@ impl Blake256 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == BLOCK_LEN {
+                use zeroize::Zeroize;
                 self.compressed_bits += (BLOCK_LEN as u64) * 8;
-                let block = self.buf;
+                let mut block = self.buf;
                 self.compress(&block, self.compressed_bits);
+                block.zeroize();
                 self.buf_len = 0;
             }
             if data.is_empty() {
@@ -192,11 +194,15 @@ impl Blake256 {
         // above — which cannot drop its copy, since `self.buf` is borrowed
         // from the `self` that `compress` needs mutably.
         let mut chunks = data.chunks_exact(BLOCK_LEN);
-        for blk in &mut chunks {
-            self.compressed_bits += (BLOCK_LEN as u64) * 8;
+        {
+            use zeroize::Zeroize;
             let mut b = [0u8; BLOCK_LEN];
-            b.copy_from_slice(blk);
-            self.compress(&b, self.compressed_bits);
+            for blk in &mut chunks {
+                self.compressed_bits += (BLOCK_LEN as u64) * 8;
+                b.copy_from_slice(blk);
+                self.compress(&b, self.compressed_bits);
+            }
+            b.zeroize();
         }
 
         let rem = chunks.remainder();
@@ -212,6 +218,7 @@ impl Blake256 {
         // Padding: 0x80, zeros, a 0x01 terminator bit before the 64-bit BE
         // length. If the remainder leaves no room for the 9 trailing bytes,
         // emit two blocks.
+        use zeroize::Zeroize;
         let mut last = [0u8; BLOCK_LEN];
         last[..rem].copy_from_slice(&self.buf[..rem]);
         last[rem] = 0x80;
@@ -228,14 +235,17 @@ impl Blake256 {
                 total_bits
             };
             self.compress(&last, counter);
+            last.zeroize();
         } else {
             // First padding block carries the remaining data bits (counter =
             // total), second block is length-only (counter = 0).
             self.compress(&last, total_bits);
+            last.zeroize();
             let mut tail = [0u8; BLOCK_LEN];
             tail[55] |= 0x01;
             tail[56..].copy_from_slice(&total_bits.to_be_bytes());
             self.compress(&tail, 0);
+            tail.zeroize();
         }
 
         let mut out = [0u8; OUT_LEN];

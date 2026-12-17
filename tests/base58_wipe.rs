@@ -95,4 +95,14 @@ fn a_failed_base58_decode_leaves_nothing_in_freed_memory() {
         dirty, 0,
         "Address::decode freed a partial decode of the key unwiped"
     );
+
+    // An intact, checksum-valid dprv passed to Address::decode must also wipe
+    // its decoded payload before returning UnknownPrefix.
+    const VALID_DPRV: &str = "dprv3hCznBesA6jBtmoyVFPfyMSZ1qYZ3WdjdebquvkEfmRfxC9VFEFi2YDaJqHnx7uGe75eGSa3Mn3oHK11hBW7KZUrPxwbCPBmuCi1nwm182s";
+    let (res, dirty) = dirty_frees(|| Address::decode(VALID_DPRV));
+    assert_eq!(res, Err(Error::UnknownPrefix));
+    assert_eq!(
+        dirty, 0,
+        "Address::decode freed a valid dprv payload unwiped on UnknownPrefix"
+    );
 }

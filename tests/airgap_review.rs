@@ -1165,7 +1165,7 @@ fn prev_tx_prefix_refuses_a_full_serialization() {
     req.verify_prev_txs()
         .expect("a prefix serialization verifies");
 
-    // Full: refused, even though it hashes to the same txid.
+    // Full: refused (and its SER_FULL header would hash to a different value anyway).
     req.inputs[0].prev_tx_prefix = Some(tx.serialize_full());
     assert!(
         matches!(
@@ -1177,6 +1177,34 @@ fn prev_tx_prefix_refuses_a_full_serialization() {
 
     // The prefix really is the smaller half.
     assert!(tx.serialize_prefix().len() < tx.serialize_full().len());
+}
+
+#[test]
+fn review_owned_distinguishes_non_standard_scripts_by_hex() {
+    let secp = Secp256k1::new();
+    let m = master();
+    let account = account_pub(&secp, &m);
+    let acct = m.account_key(&secp, 0).unwrap();
+    let own_key = acct.address_key(&secp, BRANCH_EXTERNAL, 0).unwrap();
+    let input_script = p2pkh_script(&hash160(&own_key.compressed_pubkey(&secp))).to_vec();
+
+    let script_a = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    let script_b = vec![0x6a, 0x04, 0xca, 0xfe, 0xba, 0xbe];
+    let req = basic_request(
+        input_script,
+        vec![recipient(10_000, script_a), recipient(20_000, script_b)],
+    );
+    let summary = req.review_owned(&secp, &account).unwrap();
+    assert_eq!(summary.recipients.len(), 2);
+    assert_eq!(
+        summary.recipients[0].0,
+        "<non-standard script: 6a04deadbeef>"
+    );
+    assert_eq!(
+        summary.recipients[1].0,
+        "<non-standard script: 6a04cafebabe>"
+    );
+    assert_ne!(summary.recipients[0].0, summary.recipients[1].0);
 }
 
 /// `review_owned` must prove INPUT ownership, not just output ownership.

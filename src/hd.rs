@@ -278,7 +278,21 @@ impl ExtPrivKey {
     /// [`Self::derive_child_bip32_std`] for the strict form and the module docs
     /// for why they differ.
     pub fn derive_child(&self, secp: &Secp256k1<All>, index: u32) -> Result<Self, Error> {
-        self.derive_child_inner(secp, index, false)
+        self.derive_child_step(secp, index, false, None, true)
+    }
+
+    /// Derive a non-hardened child using a precomputed `(parent_pubkey, parent_fp)`
+    /// pair so batch signers avoid repeating the parent point multiplication and
+    /// `hash160` on every input derived from the same branch key.
+    #[cfg(feature = "airgap")]
+    pub(crate) fn derive_child_with_cached_parent(
+        &self,
+        secp: &Secp256k1<All>,
+        index: u32,
+        parent_pubkey: &[u8; 33],
+        parent_fp: [u8; 4],
+    ) -> Result<Self, Error> {
+        self.derive_child_step(secp, index, false, Some((parent_pubkey, parent_fp)), true)
     }
 
     /// BIP32 CKDpriv, **strict BIP32** — the equivalent of dcrd
@@ -290,23 +304,25 @@ impl ExtPrivKey {
     /// each hardened step. Use it only when strict BIP32 is what you want;
     /// anything that has to agree with a dcrwallet or decrediton seed must not.
     pub fn derive_child_bip32_std(&self, secp: &Secp256k1<All>, index: u32) -> Result<Self, Error> {
-        self.derive_child_inner(secp, index, true)
+        self.derive_child_step(secp, index, true, None, true)
     }
 
-    fn derive_child_inner(
+    fn derive_child_step(
         &self,
         secp: &Secp256k1<All>,
         index: u32,
         strict_bip32: bool,
+        cached_parent: Option<(&[u8; 33], [u8; 4])>,
+        need_fingerprint: bool,
     ) -> Result<Self, Error> {
         let depth = self.depth.checked_add(1).ok_or(Error::Derivation)?;
-        // One point multiplication, reused for both the non-hardened HMAC input
-        // and the child's parent fingerprint. Computing it twice (as an earlier
-        // version did) doubled the curve work of every non-hardened step, which
-        // is the hot path when deriving address keys.
-        let parent_pubkey = self.compressed_pubkey(secp);
         let mut mac = HmacSha512::new_from_slice(&self.chain_code).expect("hmac key");
-        if index >= HARDENED {
+        // Only compute the parent compressed pubkey when it is actually needed:
+        // non-hardened steps require it for HMAC input, and callers that keep
+        // the derived child require its parent fingerprint. Intermediate hardened
+        // hops inside `derive_path` discard the parent fingerprint immediately,
+        // so skipping the point multiplication there saves an EC multiply per hop.
+        let parent_fp = if index >= HARDENED {
             // dcrd builds a zeroed 37-byte buffer, copies the parent private key
             // in at offset 1, and writes ser32(index) at offset 33
             // (`hdkeychain/extendedkey.go` `child`). In the Decred variant the
@@ -337,10 +353,33 @@ impl ExtPrivKey {
             // Both buffers held the parent secret.
             data.zeroize();
             key.zeroize();
+            if need_fingerprint {
+                match cached_parent {
+                    Some((_, fp)) => fp,
+                    None => self.fingerprint(secp),
+                }
+            } else {
+                [0u8; 4]
+            }
         } else {
+            let (parent_pubkey, cached_fp) = match cached_parent {
+                Some((pk, fp)) => (*pk, Some(fp)),
+                None => (self.compressed_pubkey(secp), None),
+            };
             mac.update(&parent_pubkey);
             mac.update(&index.to_be_bytes());
-        }
+            if need_fingerprint {
+                match cached_fp {
+                    Some(fp) => fp,
+                    None => {
+                        let h = crate::hashing::hash160(&parent_pubkey);
+                        [h[0], h[1], h[2], h[3]]
+                    }
+                }
+            } else {
+                [0u8; 4]
+            }
+        };
         let mut i = mac.finalize().into_bytes();
 
         // The intermediate's left half is the tweak that, together with the
@@ -359,13 +398,12 @@ impl ExtPrivKey {
             let mut chain_code = [0u8; 32];
             chain_code.copy_from_slice(&i[32..]);
 
-            let h = crate::hashing::hash160(&parent_pubkey);
             Ok(ExtPrivKey {
                 network: self.network,
                 secret,
                 chain_code,
                 depth,
-                parent_fingerprint: [h[0], h[1], h[2], h[3]],
+                parent_fingerprint: parent_fp,
                 child_number: index,
                 // dcrd strips the key it just produced only on the legacy path, so
                 // that is exactly when the child's stored form is the short one.
@@ -380,8 +418,9 @@ impl ExtPrivKey {
     /// variant, i.e. repeated [`Self::derive_child`].
     pub fn derive_path(&self, secp: &Secp256k1<All>, path: &[u32]) -> Result<Self, Error> {
         let mut key = self.clone();
-        for &idx in path {
-            key = key.derive_child(secp, idx)?;
+        for (pos, &idx) in path.iter().enumerate() {
+            let need_fp = pos + 1 == path.len();
+            key = key.derive_child_step(secp, idx, false, None, need_fp)?;
         }
         Ok(key)
     }
@@ -394,8 +433,9 @@ impl ExtPrivKey {
         path: &[u32],
     ) -> Result<Self, Error> {
         let mut key = self.clone();
-        for &idx in path {
-            key = key.derive_child_bip32_std(secp, idx)?;
+        for (pos, &idx) in path.iter().enumerate() {
+            let need_fp = pos + 1 == path.len();
+            key = key.derive_child_step(secp, idx, true, None, need_fp)?;
         }
         Ok(key)
     }
