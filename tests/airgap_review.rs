@@ -1628,6 +1628,32 @@ fn validate_refuses_each_structural_rule_by_name() {
         req,
         "output branch and index must both be present or both absent",
     );
+
+    // Input missing its funding prefix.
+    let mut req = valid();
+    req.inputs[0].prev_tx_prefix = None;
+    refused(req, "input without prev_tx_prefix");
+
+    // Change flag disagreeing with derivation-path presence, in both directions.
+    let mut req = valid();
+    req.outputs[0].is_change = true;
+    refused(req, "change output must carry its derivation path");
+    let mut req = valid();
+    req.outputs[0].branch = Some(BRANCH_INTERNAL);
+    req.outputs[0].index = Some(0);
+    refused(req, "non-change output must not carry a derivation path");
+
+    // Out-of-schema change output branch and hardened output index.
+    let mut req = valid();
+    req.outputs[0].is_change = true;
+    req.outputs[0].branch = Some(2);
+    req.outputs[0].index = Some(0);
+    refused(req, "unknown output derivation branch");
+    let mut req = valid();
+    req.outputs[0].is_change = true;
+    req.outputs[0].branch = Some(BRANCH_INTERNAL);
+    req.outputs[0].index = Some(dcr_rs::hd::HARDENED);
+    refused(req, "hardened output address index");
 }
 
 /// The fee ceiling, on both of its edges.
@@ -1681,4 +1707,269 @@ fn validate_fee_ceiling_boundaries() {
 
     // ...and one atom more is not.
     refused(with_fee(value_in, fee + 1));
+}
+
+/// `decode_sign_request` must enforce `MAX_INPUTS` and `MAX_OUTPUTS` while
+/// decoding CBOR, not only in `validate()`, so a compact hostile payload inside
+/// `MAX_PACKAGE_BYTES` cannot amplify into tens of thousands of structs.
+#[test]
+fn decode_enforces_input_and_output_caps() {
+    use dcr_rs::airgap::{MAX_INPUTS, MAX_OUTPUTS, MAX_PACKAGE_BYTES};
+
+    // Minimal valid-schema OutputMeta `[0, 0, h'', false]` = 5 bytes on wire.
+    const COMPACT_OUTPUT: [u8; 5] = [0x84, 0x00, 0x00, 0x40, 0xf4];
+    // Minimal valid-schema InputMeta `[h'<32 zeros>', 0, 0, 0, 0, 0, 0, h'']` = 42 bytes.
+    let mut compact_input = Vec::with_capacity(42);
+    compact_input.extend_from_slice(&[0x88, 0x58, 0x20]);
+    compact_input.extend_from_slice(&[0u8; 32]);
+    compact_input.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+    assert_eq!(compact_input.len(), 42);
+
+    let encode_cbor_array_hdr = |buf: &mut Vec<u8>, len: u32| {
+        if len <= 23 {
+            buf.push(0x80 | (len as u8));
+        } else if len <= u8::MAX as u32 {
+            buf.push(0x98);
+            buf.push(len as u8);
+        } else if len <= u16::MAX as u32 {
+            buf.push(0x99);
+            buf.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            buf.push(0x9a);
+            buf.extend_from_slice(&len.to_be_bytes());
+        }
+    };
+
+    let build_with_outputs = |count: u32, indef: bool| {
+        let mut buf = vec![0x87, FORMAT_VERSION, 0x01, 0x00, 0x00, 0x00, 0x80];
+        if indef {
+            buf.push(0x9f);
+        } else {
+            encode_cbor_array_hdr(&mut buf, count);
+        }
+        for _ in 0..count {
+            buf.extend_from_slice(&COMPACT_OUTPUT);
+        }
+        if indef {
+            buf.push(0xff);
+        }
+        buf
+    };
+
+    let build_with_inputs = |count: u32, indef: bool| {
+        let mut buf = vec![0x87, FORMAT_VERSION, 0x01, 0x00, 0x00, 0x00];
+        if indef {
+            buf.push(0x9f);
+        } else {
+            encode_cbor_array_hdr(&mut buf, count);
+        }
+        for _ in 0..count {
+            buf.extend_from_slice(&compact_input);
+        }
+        if indef {
+            buf.push(0xff);
+        }
+        buf.push(0x80); // empty outputs
+        buf
+    };
+
+    // Exactly MAX_OUTPUTS decodes (definite and indefinite), one more is refused.
+    let ok_out_def = build_with_outputs(MAX_OUTPUTS as u32, false);
+    assert_eq!(
+        decode_sign_request(&ok_out_def).unwrap().outputs.len(),
+        MAX_OUTPUTS
+    );
+    let ok_out_indef = build_with_outputs(MAX_OUTPUTS as u32, true);
+    assert_eq!(
+        decode_sign_request(&ok_out_indef).unwrap().outputs.len(),
+        MAX_OUTPUTS
+    );
+    for indef in [false, true] {
+        let over = build_with_outputs(MAX_OUTPUTS as u32 + 1, indef);
+        assert!(over.len() < MAX_PACKAGE_BYTES);
+        assert_eq!(
+            decode_sign_request(&over).unwrap_err(),
+            Error::InvalidRequest("too many inputs or outputs"),
+            "outputs MAX+1 (indef={indef})"
+        );
+    }
+
+    // Hostile amplification payload fitting inside MAX_PACKAGE_BYTES (50,000
+    // outputs = ~250 KiB) and a declared-huge-length header both fail fast.
+    let amplified = build_with_outputs(50_000, false);
+    assert!(amplified.len() < MAX_PACKAGE_BYTES);
+    assert_eq!(
+        decode_sign_request(&amplified).unwrap_err(),
+        Error::InvalidRequest("too many inputs or outputs")
+    );
+    let mut declared_huge = vec![0x87, FORMAT_VERSION, 0x01, 0x00, 0x00, 0x00, 0x80];
+    encode_cbor_array_hdr(&mut declared_huge, u32::MAX);
+    assert_eq!(
+        decode_sign_request(&declared_huge).unwrap_err(),
+        Error::InvalidRequest("too many inputs or outputs")
+    );
+
+    // Same boundary for inputs (definite and indefinite).
+    let ok_in_def = build_with_inputs(MAX_INPUTS as u32, false);
+    assert_eq!(
+        decode_sign_request(&ok_in_def).unwrap().inputs.len(),
+        MAX_INPUTS
+    );
+    let ok_in_indef = build_with_inputs(MAX_INPUTS as u32, true);
+    assert_eq!(
+        decode_sign_request(&ok_in_indef).unwrap().inputs.len(),
+        MAX_INPUTS
+    );
+    for indef in [false, true] {
+        let over = build_with_inputs(MAX_INPUTS as u32 + 1, indef);
+        assert!(over.len() < MAX_PACKAGE_BYTES);
+        assert_eq!(
+            decode_sign_request(&over).unwrap_err(),
+            Error::InvalidRequest("too many inputs or outputs"),
+            "inputs MAX+1 (indef={indef})"
+        );
+    }
+
+    // Truncated SignRequest missing required inputs/outputs still returns Parse.
+    let missing_fields = [0x85, FORMAT_VERSION, 0x01, 0x00, 0x00, 0x00];
+    assert_eq!(
+        decode_sign_request(&missing_fields).unwrap_err(),
+        Error::Parse
+    );
+}
+
+/// Exercise the sorted-index (`n > 16`) duplicate-outpoint and funding-prefix
+/// deduplication path in `validate()` and standalone `verify_prev_txs()`:
+/// shared funders, non-adjacent duplicates, tampered duplicate-hash prefixes,
+/// original-order error precedence, and a full `MAX_INPUTS` consolidation.
+#[test]
+fn large_input_validate_and_verify_prev_txs_dedup() {
+    use dcr_rs::airgap::MAX_INPUTS;
+
+    let script = foreign_script(0x42);
+    let mk_distinct = |nonce: u32, value: i64| -> InputMeta {
+        let tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_outpoint: OutPoint {
+                    hash: [0u8; 32],
+                    index: nonce,
+                    tree: 0,
+                },
+                sequence: 0xffff_ffff,
+                value_in: value,
+                block_height: 0,
+                block_index: 0xffff_ffff,
+                signature_script: vec![0x00],
+            }],
+            tx_out: vec![TxOut {
+                value,
+                version: 0,
+                pk_script: script.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        InputMeta {
+            prev_hash: tx.tx_hash(),
+            prev_index: 0,
+            tree: 0,
+            sequence: 0xffff_ffff,
+            value_in: value,
+            branch: BRANCH_EXTERNAL,
+            index: 0,
+            prev_script: script.clone(),
+            prev_tx_prefix: Some(tx.serialize_prefix()),
+        }
+    };
+
+    // 25 inputs: 23 distinct funding txs plus 2 outputs of one shared funder at
+    // non-adjacent indices (2 and 18).
+    let (shared_hash, shared_prefix) = funding_two_outputs(100_000, &script);
+    let mut inputs: Vec<InputMeta> = (0..25u32).map(|n| mk_distinct(n, 100_000)).collect();
+    inputs[2].prev_hash = shared_hash;
+    inputs[2].prev_index = 0;
+    inputs[2].prev_tx_prefix = Some(shared_prefix.clone());
+    inputs[18].prev_hash = shared_hash;
+    inputs[18].prev_index = 1;
+    inputs[18].prev_tx_prefix = Some(shared_prefix);
+
+    let base = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 0,
+        lock_time: 0,
+        expiry: 0,
+        inputs,
+        outputs: vec![recipient(25 * 100_000 - 10_000, foreign_script(0xee))],
+        account_fp: None,
+    };
+    base.validate().expect("valid 25-input request");
+    base.verify_prev_txs()
+        .expect("standalone verify_prev_txs passes");
+
+    // Non-adjacent duplicate outpoint (index 3 cloned onto index 19) is caught.
+    let mut dup = base.clone();
+    dup.inputs[19] = dup.inputs[3].clone();
+    assert_eq!(
+        dup.validate(),
+        Err(Error::InvalidRequest("same coin listed twice"))
+    );
+
+    // Tampered funding prefix sharing the same prev_hash at a later index must
+    // still hash and fail rather than trusting the earlier verified entry.
+    let mut tampered = base.clone();
+    let (_, other_prefix) = funding_two_outputs(100_000, &foreign_script(0x99));
+    tampered.inputs[18].prev_tx_prefix = Some(other_prefix);
+    assert_eq!(
+        tampered.verify_prev_txs(),
+        Err(Error::InvalidRequest(
+            "prev_tx_prefix does not hash to the declared prevout"
+        ))
+    );
+    assert_eq!(
+        tampered.validate(),
+        Err(Error::InvalidRequest(
+            "prev_tx_prefix does not hash to the declared prevout"
+        ))
+    );
+
+    // Original input error precedence is preserved even when a later failing
+    // input has a lexicographically smaller prev_hash.
+    let mut ordered = base.clone();
+    // Pick two indices where inputs[hi].prev_hash > inputs[lo].prev_hash and
+    // place the higher hash at index 0, lower hash at index 24.
+    if ordered.inputs[0].prev_hash < ordered.inputs[24].prev_hash {
+        ordered.inputs.swap(0, 24);
+    }
+    assert!(ordered.inputs[0].prev_hash > ordered.inputs[24].prev_hash);
+    ordered.inputs[0].prev_index = 9; // past end
+    ordered.inputs[24].value_in = 1; // amount mismatch
+    assert_eq!(
+        ordered.verify_prev_txs(),
+        Err(Error::InvalidRequest(
+            "prev_index past end of prev_tx_prefix"
+        ))
+    );
+
+    // Full MAX_INPUTS (1,000) distinct inputs validates and round-trips through CBOR.
+    let many_inputs: Vec<InputMeta> = (0..MAX_INPUTS as u32)
+        .map(|n| mk_distinct(n, 100_000))
+        .collect();
+    let full_req = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 0,
+        lock_time: 0,
+        expiry: 0,
+        inputs: many_inputs,
+        outputs: vec![recipient(
+            MAX_INPUTS as i64 * 100_000 - 10_000,
+            foreign_script(0xee),
+        )],
+        account_fp: None,
+    };
+    let encoded = encode_sign_request(&full_req).unwrap();
+    let decoded = decode_sign_request(&encoded).unwrap();
+    decoded.validate().expect("1,000-input package validates");
 }

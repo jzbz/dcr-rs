@@ -228,10 +228,10 @@ pub struct SignRequest {
     #[n(4)]
     pub expiry: u32,
     /// Inputs to sign.
-    #[n(5)]
+    #[cbor(n(5), decode_with = "decode_inputs")]
     pub inputs: Vec<InputMeta>,
     /// Outputs of the transaction.
-    #[n(6)]
+    #[cbor(n(6), decode_with = "decode_outputs")]
     pub outputs: Vec<OutputMeta>,
     /// OPTIONAL (added without a format bump, back at version 1; a package that
     /// omits it decodes with `None`): BIP32 fingerprint of the ACCOUNT key this
@@ -285,11 +285,72 @@ pub fn encode_sign_request(req: &SignRequest) -> Result<Vec<u8>, Error> {
 /// real budget.
 pub const MAX_PACKAGE_BYTES: usize = 512 * 1024;
 
-/// Decode a sign request, enforcing the size and format-version gates.
+const TOO_MANY_ITEMS_MSG: &str = "too many inputs or outputs";
+
+/// Decode a CBOR array of `T` capped at `MAX` elements so a hostile package
+/// inside [`MAX_PACKAGE_BYTES`] cannot expand into ~100k structs before
+/// [`SignRequest::validate`] runs.
+///
+/// Allocates lazily (`Vec::new()`), so a definite header declaring a huge
+/// count (or `MAX` items followed by EOF) does not pre-allocate on trust.
+fn decode_vec_bounded<'b, C, T, const MAX: usize>(
+    d: &mut minicbor::Decoder<'b>,
+    ctx: &mut C,
+) -> Result<Vec<T>, minicbor::decode::Error>
+where
+    T: Decode<'b, C>,
+{
+    let pos = d.position();
+    let mut out = Vec::new();
+    match d.array()? {
+        Some(len) => {
+            if len > MAX as u64 {
+                return Err(minicbor::decode::Error::message(TOO_MANY_ITEMS_MSG).at(pos));
+            }
+            for _ in 0..len {
+                out.push(T::decode(d, ctx)?);
+            }
+        }
+        None => {
+            while d.datatype()? != minicbor::data::Type::Break {
+                if out.len() >= MAX {
+                    return Err(
+                        minicbor::decode::Error::message(TOO_MANY_ITEMS_MSG).at(d.position())
+                    );
+                }
+                out.push(T::decode(d, ctx)?);
+            }
+            d.skip()?;
+        }
+    }
+    Ok(out)
+}
+
+fn decode_inputs<'b, C>(
+    d: &mut minicbor::Decoder<'b>,
+    ctx: &mut C,
+) -> Result<Vec<InputMeta>, minicbor::decode::Error> {
+    decode_vec_bounded::<C, InputMeta, MAX_INPUTS>(d, ctx)
+}
+
+fn decode_outputs<'b, C>(
+    d: &mut minicbor::Decoder<'b>,
+    ctx: &mut C,
+) -> Result<Vec<OutputMeta>, minicbor::decode::Error> {
+    decode_vec_bounded::<C, OutputMeta, MAX_OUTPUTS>(d, ctx)
+}
+
+/// Decode a sign request, enforcing the size, element-count, and format-version
+/// gates.
 ///
 /// Only [`FORMAT_VERSION`] is accepted. Version 1 packages are refused here
 /// rather than downgraded to an unverified path, because the sender picks the
 /// version and would otherwise choose the weaker one.
+///
+/// [`MAX_INPUTS`] and [`MAX_OUTPUTS`] are enforced during CBOR decoding itself
+/// (in addition to [`SignRequest::validate`]), so a compact hostile payload
+/// inside [`MAX_PACKAGE_BYTES`] cannot expand into tens of thousands of structs
+/// on a constrained signer before validation runs.
 ///
 /// `bytes` must be exactly the package: a caller that hands over a fixed-size
 /// or zero-padded scratch buffer rather than slicing to the length its transport
@@ -309,7 +370,13 @@ pub fn decode_sign_request(bytes: &[u8]) -> Result<SignRequest, Error> {
     // future encoder decode against this build — the additive-field forward
     // compatibility `account_fp` relies on.
     let mut d = minicbor::Decoder::new(bytes);
-    let req: SignRequest = d.decode().map_err(|_| Error::Parse)?;
+    let req: SignRequest = d.decode().map_err(|e| {
+        if e.is_message() && format!("{e}").contains(TOO_MANY_ITEMS_MSG) {
+            Error::InvalidRequest(TOO_MANY_ITEMS_MSG)
+        } else {
+            Error::Parse
+        }
+    })?;
     if d.position() != bytes.len() {
         return Err(Error::InvalidRequest("trailing bytes after package"));
     }
@@ -441,6 +508,11 @@ impl<'a> BranchPubCache<'a> {
     }
 }
 
+/// Input-count threshold above which duplicate detection and funding-prefix
+/// deduplication switch from a zero-allocation linear scan to sorting an index
+/// vector (`Vec<usize>`).
+const SORT_DEDUP_THRESHOLD: usize = 16;
+
 impl SignRequest {
     /// Sum of all input amounts, in atoms (saturating on hostile overflow).
     pub fn input_total(&self) -> i64 {
@@ -466,8 +538,32 @@ impl SignRequest {
     /// Needs no key material, so a caller may run it before asking for a
     /// password.
     pub fn verify_prev_txs(&self) -> Result<(), Error> {
-        let mut verified: Vec<([u8; 32], &[u8])> = Vec::new();
-        for meta in &self.inputs {
+        if self.inputs.len() > SORT_DEDUP_THRESHOLD {
+            let mut order: Vec<usize> = (0..self.inputs.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                self.inputs[a]
+                    .prev_hash
+                    .cmp(&self.inputs[b].prev_hash)
+                    .then_with(|| a.cmp(&b))
+            });
+            self.verify_prev_txs_with_order(Some(&order))
+        } else {
+            self.verify_prev_txs_with_order(None)
+        }
+    }
+
+    /// Core implementation of [`Self::verify_prev_txs`].
+    ///
+    /// Processes inputs in their original order so error precedence is
+    /// unchanged. When `order_by_hash` is `Some`, it must be a permutation of
+    /// `0..self.inputs.len()` sorted by `(prev_hash, index)`, letting each
+    /// input locate the earliest earlier input sharing its `prev_hash` in
+    /// O(log n) time and O(n) `usize` memory instead of an O(n²) scan over a
+    /// copied `(hash, slice)` vector. Because every earlier index already passed
+    /// `sum256(prev_raw) == prev_hash`, byte-equality with that earlier prefix
+    /// proves `raw` hashes to `prev_hash` without hashing it again.
+    fn verify_prev_txs_with_order(&self, order_by_hash: Option<&[usize]>) -> Result<(), Error> {
+        for (idx, meta) in self.inputs.iter().enumerate() {
             let raw = meta.prev_tx_prefix.as_ref().ok_or(Error::InvalidRequest(
                 "format version 3 input without prev_tx_prefix",
             ))?;
@@ -480,16 +576,22 @@ impl SignRequest {
             // on the heap. Loosening the parser later tightens this rather than
             // breaking it: a non-canonical prefix would simply stop matching
             // its declared txid.
-            let already_verified = verified
-                .iter()
-                .any(|&(h, r)| h == meta.prev_hash && r == raw.as_slice());
-            if !already_verified {
-                if sum256(raw) != meta.prev_hash {
-                    return Err(Error::InvalidRequest(
-                        "prev_tx_prefix does not hash to the declared prevout",
-                    ));
+            let already_verified = match order_by_hash {
+                Some(order) => {
+                    let pos = order.partition_point(|&k| self.inputs[k].prev_hash < meta.prev_hash);
+                    let first = order[pos];
+                    first < idx
+                        && self.inputs[first].prev_tx_prefix.as_deref() == Some(raw.as_slice())
                 }
-                verified.push((meta.prev_hash, raw.as_slice()));
+                None => self.inputs[..idx].iter().any(|prev| {
+                    prev.prev_hash == meta.prev_hash
+                        && prev.prev_tx_prefix.as_deref() == Some(raw.as_slice())
+                }),
+            };
+            if !already_verified && sum256(raw) != meta.prev_hash {
+                return Err(Error::InvalidRequest(
+                    "prev_tx_prefix does not hash to the declared prevout",
+                ));
             }
             let out = out.ok_or(Error::InvalidRequest(
                 "prev_index past end of prev_tx_prefix",
@@ -524,7 +626,7 @@ impl SignRequest {
         // a SignRequest can also be constructed directly or decoded by other
         // means, and the whole point of refusing version 1 is that the *sender*
         // must not get to choose the weaker path. A gate only one entry point
-        // enforces is a gate.
+        // enforces is not a gate.
         if self.format_version != FORMAT_VERSION {
             return Err(Error::UnsupportedVersion);
         }
@@ -534,7 +636,7 @@ impl SignRequest {
             ));
         }
         if self.inputs.len() > MAX_INPUTS || self.outputs.len() > MAX_OUTPUTS {
-            return Err(Error::InvalidRequest("too many inputs or outputs"));
+            return Err(Error::InvalidRequest(TOO_MANY_ITEMS_MSG));
         }
         // Only version 1 transactions are standard on Decred, and DCP0008 caps
         // the version at 3 in consensus. Anything else assembles into a tx the
@@ -598,9 +700,14 @@ impl SignRequest {
                     "output branch and index must both be present or both absent",
                 ));
             }
-            if o.is_change != o.branch.is_some() {
+            if o.is_change && o.branch.is_none() {
                 return Err(Error::InvalidRequest(
                     "change output must carry its derivation path",
+                ));
+            }
+            if !o.is_change && o.branch.is_some() {
+                return Err(Error::InvalidRequest(
+                    "non-change output must not carry a derivation path",
                 ));
             }
             if let (Some(branch), Some(index)) = (o.branch, o.index) {
@@ -635,26 +742,61 @@ impl SignRequest {
             return Err(Error::InvalidRequest("fee is implausibly large"));
         }
         // The same coin listed twice inflates the apparent input total and
-        // understates the fee shown for review. O(n²) is fine under MAX_INPUTS.
-        for (a, i) in self.inputs.iter().enumerate() {
-            for j in &self.inputs[a + 1..] {
+        // understates the fee shown for review. Keep small transactions
+        // zero-allocation; above SORT_DEDUP_THRESHOLD sort one index Vec in
+        // O(n log n) and reuse it for verify_prev_txs deduplication.
+        if self.inputs.len() > SORT_DEDUP_THRESHOLD {
+            let mut order: Vec<usize> = (0..self.inputs.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                let ia = &self.inputs[a];
+                let ib = &self.inputs[b];
+                ia.prev_hash
+                    .cmp(&ib.prev_hash)
+                    .then_with(|| ia.prev_index.cmp(&ib.prev_index))
+                    .then_with(|| ia.tree.cmp(&ib.tree))
+            });
+            for pair in order.windows(2) {
+                let i = &self.inputs[pair[0]];
+                let j = &self.inputs[pair[1]];
                 if i.prev_hash == j.prev_hash && i.prev_index == j.prev_index && i.tree == j.tree {
                     return Err(Error::InvalidRequest("same coin listed twice"));
                 }
             }
+            // Re-sort the same index buffer by (prev_hash, original_index) so
+            // verify_prev_txs_with_order stays O(n log n) without a second
+            // allocation and preserves original input error order.
+            order.sort_unstable_by(|&a, &b| {
+                self.inputs[a]
+                    .prev_hash
+                    .cmp(&self.inputs[b].prev_hash)
+                    .then_with(|| a.cmp(&b))
+            });
+            self.verify_prev_txs_with_order(Some(&order))
+        } else {
+            for (a, i) in self.inputs.iter().enumerate() {
+                for j in &self.inputs[a + 1..] {
+                    if i.prev_hash == j.prev_hash
+                        && i.prev_index == j.prev_index
+                        && i.tree == j.tree
+                    {
+                        return Err(Error::InvalidRequest("same coin listed twice"));
+                    }
+                }
+            }
+            // Verify the amounts against the funding transactions, LAST so that
+            // the cheap structural checks above reject a hostile package before
+            // any parsing or hashing work.
+            //
+            // This lives inside validate() deliberately, rather than being left
+            // for callers to remember. Every entry point — the display path,
+            // the ownership check, and the signer — already calls validate()
+            // first, so putting it here means none of them can present or sign
+            // an unverified amount. A verification that callers must opt into
+            // is one a caller will eventually skip, and the display path
+            // skipping it would be just as damaging as the signer doing so: the
+            // user would be approving numbers nobody checked.
+            self.verify_prev_txs_with_order(None)
         }
-        // Verify the amounts against the funding transactions, LAST so that the
-        // cheap structural checks above reject a hostile package before any parsing
-        // or hashing work.
-        //
-        // This lives inside validate() deliberately, rather than being left for
-        // callers to remember. Every entry point — the display path, the ownership
-        // check, and the signer — already calls validate() first, so putting it
-        // here means none of them can present or sign an unverified amount. A
-        // verification that callers must opt into is one a caller will eventually
-        // skip, and the display path skipping it would be just as damaging as the
-        // signer doing so: the user would be approving numbers nobody checked.
-        self.verify_prev_txs()
     }
 
     /// Compare the optional [`SignRequest::account_fp`] against the account key

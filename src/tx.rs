@@ -367,6 +367,53 @@ impl MsgTx {
         h.finalize()
     }
 
+    /// Parse the shared prefix body (`tx_in`, `tx_out`, `lock_time`, `expiry`)
+    /// after the version word, initializing each input's witness `value_in` to
+    /// `default_value_in`. Shared by [`Self::parse_full`] and
+    /// [`Self::parse_prefix`] so the two cannot drift.
+    fn parse_prefix_body(
+        buf: &[u8],
+        pos: &mut usize,
+        default_value_in: i64,
+    ) -> Result<(Vec<TxIn>, Vec<TxOut>, u32, u32), Error> {
+        // Minimum sizes: prefix input 41 B, output 11 B.
+        let n_in = read_count(buf, pos, 41)?;
+        let mut tx_in = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
+        for _ in 0..n_in {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(read_bytes(buf, pos, 32)?);
+            let index = read_u32(buf, pos)?;
+            let tree = *read_bytes(buf, pos, 1)?.first().unwrap();
+            let sequence = read_u32(buf, pos)?;
+            tx_in.push(TxIn {
+                previous_outpoint: OutPoint { hash, index, tree },
+                sequence,
+                value_in: default_value_in,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            });
+        }
+
+        let n_out = read_count(buf, pos, 11)?;
+        let mut tx_out = Vec::with_capacity(n_out.min(PREALLOC_LIMIT));
+        for _ in 0..n_out {
+            let value = read_i64(buf, pos)?;
+            let version = read_u16(buf, pos)?;
+            let pk_script = read_var_bytes(buf, pos)?.to_vec();
+            tx_out.push(TxOut {
+                value,
+                version,
+                pk_script,
+            });
+        }
+
+        let lock_time = read_u32(buf, pos)?;
+        let expiry = read_u32(buf, pos)?;
+
+        Ok((tx_in, tx_out, lock_time, expiry))
+    }
+
     /// Parse a full (prefix+witness) Decred transaction.
     pub fn parse_full(buf: &[u8]) -> Result<MsgTx, Error> {
         let mut pos = 0usize;
@@ -377,44 +424,11 @@ impl MsgTx {
             return Err(Error::Parse);
         }
 
-        // Minimum sizes: prefix input 41 B, output 11 B, witness input 17 B.
-        let n_in = read_count(buf, &mut pos, 41)?;
-        let mut tx_in: Vec<TxIn> = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
-        for _ in 0..n_in {
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(read_bytes(buf, &mut pos, 32)?);
-            let index = read_u32(buf, &mut pos)?;
-            let tree = *read_bytes(buf, &mut pos, 1)?.first().unwrap();
-            let sequence = read_u32(buf, &mut pos)?;
-            tx_in.push(TxIn {
-                previous_outpoint: OutPoint { hash, index, tree },
-                sequence,
-                value_in: 0,
-                block_height: NULL_BLOCK_HEIGHT,
-                block_index: NULL_BLOCK_INDEX,
-                signature_script: Vec::new(),
-            });
-        }
+        let (mut tx_in, tx_out, lock_time, expiry) = Self::parse_prefix_body(buf, &mut pos, 0)?;
 
-        let n_out = read_count(buf, &mut pos, 11)?;
-        let mut tx_out = Vec::with_capacity(n_out.min(PREALLOC_LIMIT));
-        for _ in 0..n_out {
-            let value = read_i64(buf, &mut pos)?;
-            let version = read_u16(buf, &mut pos)?;
-            let pk_script = read_var_bytes(buf, &mut pos)?.to_vec();
-            tx_out.push(TxOut {
-                value,
-                version,
-                pk_script,
-            });
-        }
-
-        let lock_time = read_u32(buf, &mut pos)?;
-        let expiry = read_u32(buf, &mut pos)?;
-
-        // Witness.
+        // Witness (minimum witness input size: 17 B).
         let n_wit = read_count(buf, &mut pos, 17)?;
-        if n_wit != n_in {
+        if n_wit != tx_in.len() {
             return Err(Error::Parse);
         }
         for inp in &mut tx_in {
@@ -457,39 +471,8 @@ impl MsgTx {
             return Err(Error::Parse);
         }
 
-        let n_in = read_count(buf, &mut pos, 41)?;
-        let mut tx_in = Vec::with_capacity(n_in.min(PREALLOC_LIMIT));
-        for _ in 0..n_in {
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(read_bytes(buf, &mut pos, 32)?);
-            let index = read_u32(buf, &mut pos)?;
-            let tree = *read_bytes(buf, &mut pos, 1)?.first().unwrap();
-            let sequence = read_u32(buf, &mut pos)?;
-            tx_in.push(TxIn {
-                previous_outpoint: OutPoint { hash, index, tree },
-                sequence,
-                value_in: NULL_VALUE_IN,
-                block_height: NULL_BLOCK_HEIGHT,
-                block_index: NULL_BLOCK_INDEX,
-                signature_script: Vec::new(),
-            });
-        }
-
-        let n_out = read_count(buf, &mut pos, 11)?;
-        let mut tx_out = Vec::with_capacity(n_out.min(PREALLOC_LIMIT));
-        for _ in 0..n_out {
-            let value = read_i64(buf, &mut pos)?;
-            let version = read_u16(buf, &mut pos)?;
-            let pk_script = read_var_bytes(buf, &mut pos)?.to_vec();
-            tx_out.push(TxOut {
-                value,
-                version,
-                pk_script,
-            });
-        }
-
-        let lock_time = read_u32(buf, &mut pos)?;
-        let expiry = read_u32(buf, &mut pos)?;
+        let (tx_in, tx_out, lock_time, expiry) =
+            Self::parse_prefix_body(buf, &mut pos, NULL_VALUE_IN)?;
 
         if pos != buf.len() {
             return Err(Error::Parse);
