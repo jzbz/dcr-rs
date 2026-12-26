@@ -87,6 +87,28 @@ impl Network {
         }
     }
 
+    /// Stable wire identifier used in the airgap CBOR package (`0` = mainnet,
+    /// `1` = testnet3, `2` = simnet, `3` = regnet).
+    pub const fn airgap_id(self) -> u8 {
+        match self {
+            Network::Mainnet => 0,
+            Network::Testnet => 1,
+            Network::Simnet => 2,
+            Network::Regnet => 3,
+        }
+    }
+
+    /// Decode an airgap wire network identifier.
+    pub const fn from_airgap_id(id: u8) -> Option<Network> {
+        match id {
+            0 => Some(Network::Mainnet),
+            1 => Some(Network::Testnet),
+            2 => Some(Network::Simnet),
+            3 => Some(Network::Regnet),
+            _ => None,
+        }
+    }
+
     /// Network whose P2PKH address ID equals `id`, if any.
     pub fn from_p2pkh_id(id: [u8; 2]) -> Option<Network> {
         Network::ALL.into_iter().find(|n| n.p2pkh_addr_id() == id)

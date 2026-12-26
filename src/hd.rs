@@ -74,9 +74,18 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
+#[cfg(feature = "digest-011")]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(all(not(feature = "digest-011"), feature = "digest-010"))]
+use hmac_012::{Hmac, Mac};
 use secp256k1::{All, PublicKey, Scalar, Secp256k1, SecretKey};
+#[cfg(feature = "digest-011")]
 use sha2::Sha512;
+#[cfg(all(not(feature = "digest-011"), feature = "digest-010"))]
+use sha2_010::Sha512;
+
+#[cfg(not(any(feature = "digest-011", feature = "digest-010")))]
+compile_error!("enable either `digest-011` (default) or `digest-010`");
 
 use zeroize::Zeroize;
 

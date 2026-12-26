@@ -53,6 +53,7 @@ pub mod amount;
 pub mod blake256;
 pub mod hashing;
 pub mod hd;
+pub mod message;
 pub mod network;
 pub mod sighash;
 pub mod sign;
@@ -131,8 +132,10 @@ impl std::error::Error for Error {}
 pub use address::Address;
 #[cfg(feature = "airgap")]
 pub use airgap::{
-    decode_sign_request, encode_sign_request, sign_request, InputMeta, OutputMeta, ReviewSummary,
-    SignRequest, FORMAT_VERSION,
+    decode_message_sign_request, decode_sign_request, encode_message_sign_request,
+    encode_sign_request, sign_message_request, sign_request, InputMeta, MessageReviewSummary,
+    MessageSignRequest, OutputMeta, ReviewSummary, SignRequest, TicketCommitmentSummary,
+    TicketPurchaseSummary, TxKind, FORMAT_VERSION, MESSAGE_FORMAT_VERSION,
 };
 pub use amount::{format_amount, ATOMS_PER_DCR};
 pub use hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL, HARDENED};

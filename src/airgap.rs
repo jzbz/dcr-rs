@@ -87,12 +87,17 @@ use alloc::vec::Vec;
 use minicbor::{Decode, Encode};
 use secp256k1::{All, Secp256k1};
 
-use crate::address::{p2pkh_script, Address};
+use crate::address::{
+    p2pkh_script, parse_op_return_data, parse_sstx_commitment, parse_stake_script,
+    stake_p2pkh_script, Address, AddressKind, StakeTag, OP_SSTX,
+};
 use crate::blake256::sum256;
 use crate::hashing::hash160;
 use crate::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL};
+use crate::message::{sign_message, COMPACT_SIGNATURE_LEN};
+use crate::network::Network;
 use crate::sighash::prefix_hash_all;
-use crate::sign::sign_p2pkh_input_cached;
+use crate::sign::{sign_p2pkh_input_cached, sign_stake_p2pkh_input_cached};
 use crate::tx::{
     MsgTx, OutPoint, TxIn, TxOut, MAX_TX_IN_SEQUENCE, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX,
 };
@@ -101,6 +106,47 @@ use crate::Error;
 /// Version of the CBOR package layout. This is the ONLY version accepted; see
 /// the module docs for why accepting version 1 would reopen the amount attack.
 pub const FORMAT_VERSION: u8 = 3;
+
+/// Version of the CBOR message-signing package layout.
+pub const MESSAGE_FORMAT_VERSION: u8 = 1;
+
+/// Maximum plaintext/binary message length accepted by [`decode_message_sign_request`].
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Maximum inputs allowed in a Decred `SStx` ticket purchase transaction (`dcrd` `MaxInputsPerSStx`).
+pub const MAX_INPUTS_PER_SSTX: usize = 64;
+
+/// Kind of Decred transaction carried by a [`SignRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxKind {
+    /// Standard regular-tree spend (`OP_RETURN` memos allowed when `value == 0`).
+    Regular,
+    /// Proof-of-Stake ticket purchase (`SStx`: `OP_SSTX` voting output +
+    /// `(OP_RETURN commitment, OP_SSTXCHANGE)` output pairs).
+    TicketPurchase,
+}
+
+/// Decoded reward commitment inside a [`TicketPurchaseSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketCommitmentSummary {
+    /// Reward payout address encoded for the transaction's network.
+    pub reward_address: String,
+    /// Committed contribution amount in atoms (P2SH flag bit cleared).
+    pub committed_amount: i64,
+    /// Raw encoded vote/revocation fee limits word from the commitment script.
+    pub fee_limits: u16,
+}
+
+/// On-device review details for a Decred `SStx` ticket purchase transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketPurchaseSummary {
+    /// Ticket price locked in output 0 (`OP_SSTX`), in atoms.
+    pub ticket_price: i64,
+    /// Address receiving voting rights (`OP_SSTX` output 0).
+    pub voting_address: String,
+    /// Reward commitments (one per input).
+    pub commitments: Vec<TicketCommitmentSummary>,
+}
 
 /// Fees at or below this are always allowed regardless of proportion, so that
 /// dust consolidation — where the fee is legitimately a large share of a small
@@ -242,6 +288,11 @@ pub struct SignRequest {
     /// fund protector.
     #[cbor(n(7), with = "minicbor::bytes")]
     pub account_fp: Option<[u8; 4]>,
+    /// OPTIONAL (additive slot 8, omitted for Mainnet so v3 Mainnet packages
+    /// remain byte-identical): wire network ID (`0` = Mainnet, `1` = Testnet3,
+    /// `2` = Simnet, `3` = Regnet). Absent means [`Network::Mainnet`].
+    #[n(8)]
+    pub network: Option<u8>,
 }
 
 /// CBOR-encode a sign request.
@@ -395,7 +446,7 @@ pub fn decode_sign_request(bytes: &[u8]) -> Result<SignRequest, Error> {
 /// signs and a human is meant to see, so code that destructures this should stop
 /// compiling when a new one appears rather than quietly keep hiding it. The
 /// price is a breaking change each time one is added, which is the trade taken.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewSummary {
     /// (address, amount) for every output the device does NOT own.
     pub recipients: Vec<(String, i64)>,
@@ -431,6 +482,16 @@ pub struct ReviewSummary {
     /// (`internal/blockchain/sequencelock.go`), so the individual values carry no
     /// other consensus meaning here and would be noise on a small screen.
     pub has_nonfinal_sequence: bool,
+    /// Decred network the transaction targets.
+    pub network: Network,
+    /// BIP44 account index the transaction spends from.
+    pub account: u32,
+    /// Regular spend vs `SStx` ticket purchase.
+    pub tx_kind: TxKind,
+    /// Standard zero-value `OP_RETURN` data payloads on regular transactions.
+    pub op_returns: Vec<Vec<u8>>,
+    /// Decoded staking details when `tx_kind == TxKind::TicketPurchase`.
+    pub ticket: Option<TicketPurchaseSummary>,
 }
 // NOTE: `flagged_mismatches` was removed with the address scan. It reported
 // outputs the companion called change that the scan could not derive — a
@@ -506,6 +567,19 @@ impl<'a> BranchPubCache<'a> {
     fn script_at(&mut self, branch: u32, index: u32) -> Result<[u8; 25], Error> {
         Ok(p2pkh_script(&hash160(&self.pubkey_at(branch, index)?)))
     }
+
+    /// The stake-tagged P2PKH script the key at `branch/index` pays to.
+    fn stake_script_at(
+        &mut self,
+        tag: StakeTag,
+        branch: u32,
+        index: u32,
+    ) -> Result<[u8; 26], Error> {
+        Ok(stake_p2pkh_script(
+            tag,
+            &hash160(&self.pubkey_at(branch, index)?),
+        ))
+    }
 }
 
 /// Input-count threshold above which duplicate detection and funding-prefix
@@ -514,6 +588,131 @@ impl<'a> BranchPubCache<'a> {
 const SORT_DEDUP_THRESHOLD: usize = 16;
 
 impl SignRequest {
+    /// Target network declared by the request (absent defaults to
+    /// [`Network::Mainnet`] for format v3 compatibility).
+    pub fn resolved_network(&self) -> Result<Network, Error> {
+        match self.network {
+            None => Ok(Network::Mainnet),
+            Some(id) => Network::from_airgap_id(id)
+                .ok_or(Error::InvalidRequest("unsupported Decred network")),
+        }
+    }
+
+    /// Classify and structurally check whether this request is a regular
+    /// transaction or an `SStx` ticket purchase.
+    pub fn tx_kind(&self) -> Result<TxKind, Error> {
+        let Some(first) = self.outputs.first() else {
+            return Err(Error::InvalidRequest("transaction has no inputs or outputs"));
+        };
+        if first.pk_script.first().copied() == Some(OP_SSTX) {
+            self.validate_sstx_structure()?;
+            Ok(TxKind::TicketPurchase)
+        } else {
+            for o in &self.outputs {
+                if o.pk_script
+                    .first()
+                    .and_then(|&b| StakeTag::from_opcode(b))
+                    .is_some()
+                {
+                    return Err(Error::InvalidRequest(
+                        "stake-tagged output is only valid in a ticket purchase",
+                    ));
+                }
+            }
+            Ok(TxKind::Regular)
+        }
+    }
+
+    fn validate_sstx_structure(&self) -> Result<(), Error> {
+        if self.inputs.is_empty() || self.inputs.len() > MAX_INPUTS_PER_SSTX {
+            return Err(Error::InvalidRequest("invalid SStx input count"));
+        }
+        if self.outputs.len() != self.inputs.len() * 2 + 1 {
+            return Err(Error::InvalidRequest(
+                "SStx output count must equal 1 + 2 * inputs",
+            ));
+        }
+        let voting = &self.outputs[0];
+        if voting.value <= 0 {
+            return Err(Error::InvalidRequest("ticket price must be positive"));
+        }
+        if voting.is_change || voting.branch.is_some() {
+            return Err(Error::InvalidRequest(
+                "SStx voting output cannot be marked as change",
+            ));
+        }
+        match parse_stake_script(&voting.pk_script) {
+            Some((StakeTag::Sstx, _, _)) => {}
+            _ => {
+                return Err(Error::InvalidRequest(
+                    "SStx output 0 must be an OP_SSTX P2PKH or P2SH script",
+                ));
+            }
+        }
+
+        let mut total_commit: i128 = 0;
+        let mut total_change: i128 = 0;
+        for pair_idx in 0..self.inputs.len() {
+            let commit_out = &self.outputs[1 + pair_idx * 2];
+            let change_out = &self.outputs[2 + pair_idx * 2];
+
+            if commit_out.value != 0 {
+                return Err(Error::InvalidRequest(
+                    "SStx commitment output must carry zero value",
+                ));
+            }
+            if commit_out.is_change || commit_out.branch.is_some() {
+                return Err(Error::InvalidRequest(
+                    "SStx commitment output cannot be marked as change",
+                ));
+            }
+            let commit = parse_sstx_commitment(&commit_out.pk_script)
+                .ok_or(Error::InvalidRequest("malformed SStx commitment script"))?;
+            if commit.amount < 0 || commit.amount > MAX_ATOMS {
+                return Err(Error::InvalidRequest(
+                    "SStx commitment amount out of range",
+                ));
+            }
+
+            match parse_stake_script(&change_out.pk_script) {
+                Some((StakeTag::SstxChange, kind, _)) => {
+                    if change_out.is_change && kind != AddressKind::P2pkh {
+                        return Err(Error::InvalidRequest(
+                            "proven SStx change output must be P2PKH",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::InvalidRequest(
+                        "SStx change output must be an OP_SSTXCHANGE P2PKH or P2SH script",
+                    ));
+                }
+            }
+
+            let contrib = (self.inputs[pair_idx].value_in as i128) - (change_out.value as i128);
+            if contrib < 0 {
+                return Err(Error::InvalidRequest(
+                    "SStx change output exceeds its paired input",
+                ));
+            }
+            if (commit.amount as i128) > contrib {
+                return Err(Error::InvalidRequest(
+                    "SStx commitment amount exceeds input contribution",
+                ));
+            }
+            total_commit += commit.amount as i128;
+            total_change += change_out.value as i128;
+        }
+
+        let input_total: i128 = self.inputs.iter().map(|i| i.value_in as i128).sum();
+        if total_commit < (voting.value as i128) || total_commit > input_total - total_change {
+            return Err(Error::InvalidRequest(
+                "SStx commitment total does not match ticket purchase amounts",
+            ));
+        }
+        Ok(())
+    }
+
     /// Sum of all input amounts, in atoms (saturating on hostile overflow).
     pub fn input_total(&self) -> i64 {
         total_atoms(self.inputs.iter().map(|i| &i.value_in))
@@ -650,6 +849,7 @@ impl SignRequest {
         if self.account >= crate::hd::HARDENED {
             return Err(Error::InvalidRequest("hardened account number"));
         }
+        let _ = self.resolved_network()?;
         for i in &self.inputs {
             if i.value_in <= 0 {
                 return Err(Error::InvalidRequest("non-positive input amount"));
@@ -668,10 +868,24 @@ impl SignRequest {
             if i.index >= crate::hd::HARDENED {
                 return Err(Error::InvalidRequest("hardened address index"));
             }
-            if i.tree != 0 {
-                return Err(Error::InvalidRequest(
-                    "only regular-tree outputs can be spent",
-                ));
+            match i.tree {
+                0 => {}
+                1 => match parse_stake_script(&i.prev_script) {
+                    Some((tag, AddressKind::P2pkh, _)) if tag.is_spendable_as_coin() => {}
+                    Some((StakeTag::Sstx, _, _)) => {
+                        return Err(Error::InvalidRequest(
+                            "OP_SSTX inputs require a vote or revocation",
+                        ));
+                    }
+                    _ => {
+                        return Err(Error::InvalidRequest(
+                            "stake-tree input must spend an OP_SSTXCHANGE, OP_SSGEN, or OP_SSRTX P2PKH output",
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(Error::InvalidRequest("unsupported transaction tree"));
+                }
             }
             if i.prev_tx_prefix.is_none() {
                 return Err(Error::InvalidRequest("input without prev_tx_prefix"));
@@ -741,6 +955,7 @@ impl SignRequest {
         {
             return Err(Error::InvalidRequest("fee is implausibly large"));
         }
+        let _ = self.tx_kind()?;
         // The same coin listed twice inflates the apparent input total and
         // understates the fee shown for review. Keep small transactions
         // zero-allocation; above SORT_DEDUP_THRESHOLD sort one index Vec in
@@ -816,13 +1031,24 @@ impl SignRequest {
 
     /// Prove that every output claiming to be ours really is: derive the key at
     /// the path the companion supplied and require the output's script to be
-    /// exactly that key's P2PKH script.
+    /// exactly that key's P2PKH script (or `OP_SSTXCHANGE`-tagged P2PKH script
+    /// in a ticket purchase).
     ///
     /// Shared by the review path and the signer so both enforce it identically.
-    fn prove_change_outputs_with_cache(&self, cache: &mut BranchPubCache<'_>) -> Result<(), Error> {
+    fn prove_change_outputs_with_cache(
+        &self,
+        tx_kind: TxKind,
+        cache: &mut BranchPubCache<'_>,
+    ) -> Result<(), Error> {
         for o in &self.outputs {
             if let (Some(branch), Some(index)) = (o.branch, o.index) {
-                if o.pk_script != cache.script_at(branch, index)? {
+                let matches = match tx_kind {
+                    TxKind::Regular => o.pk_script == cache.script_at(branch, index)?,
+                    TxKind::TicketPurchase => {
+                        o.pk_script == cache.stake_script_at(StakeTag::SstxChange, branch, index)?
+                    }
+                };
+                if !matches {
                     return Err(Error::ScriptMismatch);
                 }
             }
@@ -832,31 +1058,37 @@ impl SignRequest {
 
     fn prove_change_outputs(
         &self,
+        tx_kind: TxKind,
         secp: &Secp256k1<All>,
         account: &ExtPubKey,
     ) -> Result<(), Error> {
         let mut cache = BranchPubCache::new(secp, account);
-        self.prove_change_outputs_with_cache(&mut cache)
+        self.prove_change_outputs_with_cache(tx_kind, &mut cache)
     }
 
     /// Prove that every input spends a coin this wallet controls: the claimed
-    /// `prev_script` must equal the P2PKH script of the key derived at
-    /// `branch/index` below the account key.
-    ///
-    /// `verify_prev_txs` proves an input's *amount* is real; only this proves the
-    /// coin is ours. Both matter to the review path, because `input_total` and the
-    /// fee derived from it are sums over these inputs — a foreign input with a
-    /// genuine funding transaction would otherwise inflate the total a user is
-    /// shown and make an outsized fee look proportionate.
+    /// `prev_script` must equal the P2PKH script (for `tree == 0`) or
+    /// `OP_SSTXCHANGE` / `OP_SSGEN` / `OP_SSRTX` tagged P2PKH script (for
+    /// `tree == 1`) of the key derived at `branch/index` below the account key.
     fn prove_owned_inputs_with_cache(&self, cache: &mut BranchPubCache<'_>) -> Result<(), Error> {
         for meta in &self.inputs {
-            if meta.tree != 0 {
-                return Err(Error::InvalidRequest(
-                    "only regular-tree outputs can be spent",
-                ));
-            }
-            if meta.prev_script != cache.script_at(meta.branch, meta.index)? {
-                return Err(Error::ScriptMismatch);
+            match meta.tree {
+                0 => {
+                    if meta.prev_script != cache.script_at(meta.branch, meta.index)? {
+                        return Err(Error::ScriptMismatch);
+                    }
+                }
+                1 => {
+                    let (tag, kind, _) =
+                        parse_stake_script(&meta.prev_script).ok_or(Error::ScriptMismatch)?;
+                    if kind != AddressKind::P2pkh || !tag.is_spendable_as_coin() {
+                        return Err(Error::ScriptMismatch);
+                    }
+                    if meta.prev_script != cache.stake_script_at(tag, meta.branch, meta.index)? {
+                        return Err(Error::ScriptMismatch);
+                    }
+                }
+                _ => return Err(Error::InvalidRequest("unsupported transaction tree")),
             }
         }
         Ok(())
@@ -866,54 +1098,97 @@ impl SignRequest {
     /// PROVE it owns it, by deriving the key at the path the companion supplied
     /// and requiring it to produce exactly this output's script. Everything else
     /// is an external recipient and lands in the headline amount.
-    ///
-    /// This replaces the address scan earlier versions used. That scan derived a
-    /// window of addresses guessed from the highest *input* index and applied it
-    /// to both branches — but the external and internal branches advance
-    /// independently, so change beyond the window was misfiled as a recipient and
-    /// simultaneously flagged as evidence of a hostile companion, against the
-    /// user's own address. Proving one path per output removes the guess, the
-    /// false accusation, and the thousands of EC derivations a large index could
-    /// provoke.
-    ///
-    /// The direction of failure is deliberately safe: a companion that omits the
-    /// path for an output that really is ours gets it displayed as a recipient,
-    /// over-stating what is being sent rather than hiding it. Claiming a path
-    /// that does not derive to the script is a hard error, so a recipient can
-    /// never be disguised as change.
-    ///
-    /// Runs [`SignRequest::validate`] itself, so the numbers it reports are the
-    /// verified ones. It used to rely on the caller having done so; being the one
-    /// path whose whole purpose is putting amounts in front of a human, it is the
-    /// last place that should trust its input — an unvalidated package could drive
-    /// the fee subtraction below to overflow.
     pub fn review_owned(
         &self,
         secp: &Secp256k1<All>,
         account: &ExtPubKey,
     ) -> Result<ReviewSummary, Error> {
         self.validate()?;
+        let network = self.resolved_network()?;
+        if network != account.network {
+            return Err(Error::InvalidRequest(
+                "request network does not match account key network",
+            ));
+        }
         self.check_account_fp(account)?;
+        let tx_kind = self.tx_kind()?;
         let mut cache = BranchPubCache::new(secp, account);
         self.prove_owned_inputs_with_cache(&mut cache)?;
-        self.prove_change_outputs_with_cache(&mut cache)?;
+        self.prove_change_outputs_with_cache(tx_kind, &mut cache)?;
 
         let display = |script: &[u8]| -> String {
-            Address::from_script(script, account.network)
+            Address::from_script(script, network)
                 .map(|a| a.encode())
                 .unwrap_or_else(|| format!("<non-standard script: {}>", hex_lower(script)))
         };
 
         let mut recipients = Vec::new();
         let mut change = Vec::new();
-        for o in &self.outputs {
-            let addr = display(&o.pk_script);
-            // Ownership was proven above; validate() guarantees `is_change`
-            // agrees with the presence of the path, so the path alone classifies.
-            if o.branch.is_some() {
-                change.push((addr, o.value));
-            } else {
-                recipients.push((addr, o.value));
+        let mut op_returns = Vec::new();
+        let mut ticket = None;
+
+        match tx_kind {
+            TxKind::Regular => {
+                for o in &self.outputs {
+                    if o.value == 0 && o.branch.is_none() {
+                        if let Some(data) = parse_op_return_data(&o.pk_script) {
+                            op_returns.push(data.to_vec());
+                            continue;
+                        }
+                    }
+                    let addr = display(&o.pk_script);
+                    if o.branch.is_some() {
+                        change.push((addr, o.value));
+                    } else {
+                        recipients.push((addr, o.value));
+                    }
+                }
+            }
+            TxKind::TicketPurchase => {
+                let voting = &self.outputs[0];
+                let (_, voting_kind, voting_hash) = parse_stake_script(&voting.pk_script)
+                    .ok_or(Error::InvalidRequest("malformed SStx voting script"))?;
+                let voting_address = Address {
+                    network,
+                    kind: voting_kind,
+                    hash: voting_hash,
+                }
+                .encode();
+
+                let mut commitments = Vec::with_capacity(self.inputs.len());
+                for pair_idx in 0..self.inputs.len() {
+                    let commit_out = &self.outputs[1 + pair_idx * 2];
+                    let change_out = &self.outputs[2 + pair_idx * 2];
+                    let c = parse_sstx_commitment(&commit_out.pk_script)
+                        .ok_or(Error::InvalidRequest("malformed SStx commitment script"))?;
+                    commitments.push(TicketCommitmentSummary {
+                        reward_address: c.address(network).encode(),
+                        committed_amount: c.amount,
+                        fee_limits: c.fee_limits,
+                    });
+
+                    let (_, chg_kind, chg_hash) = parse_stake_script(&change_out.pk_script)
+                        .ok_or(Error::InvalidRequest("malformed SStx change script"))?;
+                    let chg_addr = Address {
+                        network,
+                        kind: chg_kind,
+                        hash: chg_hash,
+                    }
+                    .encode();
+                    if change_out.branch.is_some() {
+                        if change_out.value > 0 {
+                            change.push((chg_addr, change_out.value));
+                        }
+                    } else if change_out.value > 0 {
+                        recipients.push((chg_addr, change_out.value));
+                    }
+                }
+
+                ticket = Some(TicketPurchaseSummary {
+                    ticket_price: voting.value,
+                    voting_address,
+                    commitments,
+                });
             }
         }
 
@@ -927,36 +1202,36 @@ impl SignRequest {
             input_total,
             output_total,
             fee: input_total - output_total,
-            // The rest of what `sign_request` writes into the signed bytes and
-            // `validate` does not constrain. `any` rather than the first input:
-            // dcrd's IsFinalizedTransaction requires EVERY input to be maxed
-            // out, so one lowered input makes the whole transaction non-final.
             lock_time: self.lock_time,
             expiry: self.expiry,
             has_nonfinal_sequence: self.inputs.iter().any(|i| i.sequence != MAX_TX_IN_SEQUENCE),
+            network,
+            account: self.account,
+            tx_kind,
+            op_returns,
+            ticket,
         })
     }
 
     /// Verify (without touching the seed) that every input spends a key this
-    /// wallet owns: the claimed `prev_script` must equal the P2PKH script of
-    /// the pubkey derived at `branch/index` below the account key. Runs
-    /// [`SignRequest::validate`] first, then enforces known branches, the
-    /// regular tree, and non-hardened indices.
-    ///
-    /// Change outputs are proven the same way: an output carrying a derivation
-    /// path must be the P2PKH script of the key at that path. So
-    /// [`Error::ScriptMismatch`] can come from an input or from a change
-    /// output.
+    /// wallet owns and every claimed change output belongs to this wallet.
     pub fn check_owned_inputs(
         &self,
         secp: &Secp256k1<All>,
         account: &ExtPubKey,
     ) -> Result<(), Error> {
         self.validate()?;
+        let network = self.resolved_network()?;
+        if network != account.network {
+            return Err(Error::InvalidRequest(
+                "request network does not match account key network",
+            ));
+        }
         self.check_account_fp(account)?;
+        let tx_kind = self.tx_kind()?;
         let mut cache = BranchPubCache::new(secp, account);
         self.prove_owned_inputs_with_cache(&mut cache)?;
-        self.prove_change_outputs_with_cache(&mut cache)
+        self.prove_change_outputs_with_cache(tx_kind, &mut cache)
     }
 }
 
@@ -988,15 +1263,18 @@ pub fn sign_request(
     // The signer re-validates on its own: it must refuse dishonest math even
     // if a caller skipped the review step.
     req.validate()?;
+    let network = req.resolved_network()?;
+    if network != master.network {
+        return Err(Error::InvalidRequest(
+            "request network does not match master key network",
+        ));
+    }
+    let tx_kind = req.tx_kind()?;
     let account = master.account_key(secp, req.account)?;
     let account_pub = account.neuter(secp);
     req.check_account_fp(&account_pub)?;
-    // Re-prove change ownership here too. validate() only checks that a change
-    // output *carries* a path in range, never that the path derives to the
-    // script; that proof lived solely in review_owned, so a caller that skipped
-    // the review could be walked into signing an attacker's address labelled as
-    // its own change. Same reasoning as the duplicated input checks below.
-    req.prove_change_outputs(secp, &account_pub)?;
+    // Re-prove change ownership here too.
+    req.prove_change_outputs(tx_kind, secp, &account_pub)?;
 
     // Assemble the unsigned tx (sigScripts empty for sighash computation).
     let mut tx = MsgTx {
@@ -1030,27 +1308,16 @@ pub fn sign_request(
         expiry: req.expiry,
     };
 
-    // The prefix half of every SigHashAll sighash is the same for all inputs and
-    // is unaffected by the signature scripts filled in below, so it is computed
-    // once here. Recomputing it per input made signing O(N²) in the tx size.
     let prefix_hash = prefix_hash_all(&tx);
-
-    // Branch keys + their compressed pubkeys & fingerprints, derived at most
-    // once each rather than repeating parent pubkey derivation per input.
     let mut branch_keys = [None, None];
 
-    // Sign each input. The structural checks duplicate check_owned_inputs on
-    // purpose: the signer must refuse out-of-schema derivation paths and
-    // stake-tree inputs on its own, even if a caller skipped the review step.
     for (idx, meta) in req.inputs.iter().enumerate() {
         let slot = branch_slot(meta.branch)?;
         if meta.index >= crate::hd::HARDENED {
             return Err(Error::InvalidRequest("hardened address index"));
         }
-        if meta.tree != 0 {
-            return Err(Error::InvalidRequest(
-                "only regular-tree outputs can be spent",
-            ));
+        if meta.tree > 1 {
+            return Err(Error::InvalidRequest("unsupported transaction tree"));
         }
         if branch_keys[slot].is_none() {
             let branch_key = account.derive_child(secp, meta.branch)?;
@@ -1063,14 +1330,172 @@ pub fn sign_request(
             branch_keys[slot].as_ref().expect("just populated");
         let key =
             branch_key.derive_child_with_cached_parent(secp, meta.index, branch_pub, *branch_fp)?;
-        // sign_p2pkh_input_cached derives the pubkey from the key it signs with
-        // and refuses unless prev_script is that pubkey's P2PKH script, so the
-        // ScriptMismatch tripwire and the secret/pubkey binding are both enforced
-        // there, in one point multiplication.
-        let sig_script =
-            sign_p2pkh_input_cached(secp, &tx, idx, &meta.prev_script, &key.secret, &prefix_hash)?;
+        let sig_script = if meta.tree == 0 {
+            sign_p2pkh_input_cached(secp, &tx, idx, &meta.prev_script, &key.secret, &prefix_hash)?
+        } else {
+            sign_stake_p2pkh_input_cached(
+                secp,
+                &tx,
+                idx,
+                &meta.prev_script,
+                &key.secret,
+                &prefix_hash,
+            )?
+        };
         tx.tx_in[idx].signature_script = sig_script;
     }
 
     Ok(tx.serialize_full())
+}
+
+/// Air-gapped Decred message-signing request package.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct MessageSignRequest {
+    /// Package format version; must equal [`MESSAGE_FORMAT_VERSION`].
+    #[n(0)]
+    pub format_version: u8,
+    /// Wire network ID (`0` = mainnet, `1` = testnet3, `2` = simnet, `3` = regnet).
+    #[n(1)]
+    pub network: u8,
+    /// BIP44 account index (non-hardened).
+    #[n(2)]
+    pub account: u32,
+    /// Branch below account (`0` external, `1` internal).
+    #[n(3)]
+    pub branch: u32,
+    /// Address index below branch (non-hardened).
+    #[n(4)]
+    pub index: u32,
+    /// Raw message bytes to sign.
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub message: Vec<u8>,
+    /// Optional 4-byte fingerprint of the account pubkey for early wrong-wallet detection.
+    #[cbor(n(6), with = "minicbor::bytes")]
+    pub account_fp: Option<[u8; 4]>,
+}
+
+/// Review summary displayed before signing a Decred message on-device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageReviewSummary {
+    /// Decred network the signing address belongs to.
+    pub network: Network,
+    /// BIP44 account index.
+    pub account: u32,
+    /// Branch (`0` external, `1` internal).
+    pub branch: u32,
+    /// Address index.
+    pub index: u32,
+    /// Derived P2PKH address (`Ds...` / `Ts...` / ...).
+    pub address: String,
+    /// Raw message bytes being signed.
+    pub message: Vec<u8>,
+}
+
+/// CBOR-encode a [`MessageSignRequest`].
+pub fn encode_message_sign_request(req: &MessageSignRequest) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    minicbor::encode(req, &mut buf).map_err(|_| Error::Encode)?;
+    Ok(buf)
+}
+
+/// Decode and gate a [`MessageSignRequest`], refusing trailing bytes, unknown
+/// format versions, and oversized messages.
+pub fn decode_message_sign_request(bytes: &[u8]) -> Result<MessageSignRequest, Error> {
+    if bytes.len() > MAX_MESSAGE_BYTES + 256 {
+        return Err(Error::InvalidRequest("message sign request too large"));
+    }
+    let mut d = minicbor::Decoder::new(bytes);
+    let req: MessageSignRequest = d.decode().map_err(|_| Error::Parse)?;
+    if d.position() != bytes.len() {
+        return Err(Error::InvalidRequest("trailing bytes after package"));
+    }
+    if req.format_version != MESSAGE_FORMAT_VERSION {
+        return Err(Error::UnsupportedVersion);
+    }
+    req.validate()?;
+    Ok(req)
+}
+
+impl MessageSignRequest {
+    /// Target Decred network for this message-signing request.
+    pub fn resolved_network(&self) -> Result<Network, Error> {
+        Network::from_airgap_id(self.network)
+            .ok_or(Error::InvalidRequest("unsupported Decred network"))
+    }
+
+    /// Validate structural invariants without touching key material.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.format_version != MESSAGE_FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
+        let _ = self.resolved_network()?;
+        if self.account >= crate::hd::HARDENED {
+            return Err(Error::InvalidRequest("hardened account number"));
+        }
+        if self.branch != BRANCH_EXTERNAL && self.branch != BRANCH_INTERNAL {
+            return Err(Error::InvalidRequest("unknown derivation branch"));
+        }
+        if self.index >= crate::hd::HARDENED {
+            return Err(Error::InvalidRequest("hardened address index"));
+        }
+        if self.message.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidRequest("message exceeds size limit"));
+        }
+        Ok(())
+    }
+
+    /// Compare optional `account_fp` against `account`.
+    pub fn check_account_fp(&self, account: &ExtPubKey) -> Result<(), Error> {
+        match self.account_fp {
+            Some(fp) if fp != account.fingerprint() => Err(Error::AccountMismatch),
+            _ => Ok(()),
+        }
+    }
+
+    /// Validate and derive the signing address for on-device review.
+    pub fn review_owned(
+        &self,
+        secp: &Secp256k1<All>,
+        account: &ExtPubKey,
+    ) -> Result<MessageReviewSummary, Error> {
+        self.validate()?;
+        let network = self.resolved_network()?;
+        if network != account.network {
+            return Err(Error::InvalidRequest(
+                "request network does not match account key network",
+            ));
+        }
+        self.check_account_fp(account)?;
+        let pubkey = account.pubkey_at(secp, self.branch, self.index)?;
+        let address = Address::from_pubkey(&pubkey, network).encode();
+        Ok(MessageReviewSummary {
+            network,
+            account: self.account,
+            branch: self.branch,
+            index: self.index,
+            address,
+            message: self.message.clone(),
+        })
+    }
+}
+
+/// Sign a [`MessageSignRequest`] using the wallet's BIP32 master key, returning
+/// the 65-byte Decred compact recoverable ECDSA signature.
+pub fn sign_message_request(
+    secp: &Secp256k1<All>,
+    master: &ExtPrivKey,
+    req: &MessageSignRequest,
+) -> Result<[u8; COMPACT_SIGNATURE_LEN], Error> {
+    req.validate()?;
+    let network = req.resolved_network()?;
+    if network != master.network {
+        return Err(Error::InvalidRequest(
+            "request network does not match master key network",
+        ));
+    }
+    let account = master.account_key(secp, req.account)?;
+    let account_pub = account.neuter(secp);
+    req.check_account_fp(&account_pub)?;
+    let key = account.address_key(secp, req.branch, req.index)?;
+    Ok(sign_message(secp, &key.secret, &req.message))
 }

@@ -9,7 +9,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(feature = "digest-011")]
 use ripemd::{Digest, Ripemd160};
+#[cfg(all(not(feature = "digest-011"), feature = "digest-010"))]
+use ripemd_01::{Digest, Ripemd160};
 
 use crate::blake256;
 use crate::Error;

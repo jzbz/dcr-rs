@@ -148,6 +148,7 @@ fn basic_request(prev_script: Vec<u8>, outputs: Vec<OutputMeta>) -> SignRequest 
         }],
         outputs,
         account_fp: None,
+        network: None,
     }
 }
 
@@ -231,6 +232,7 @@ fn cbor_layout_pins_v3_encoding() {
             index: Some(7),
         }],
         account_fp: None,
+        network: None,
     };
     let golden: String = GOLDEN_HEX.split_whitespace().collect();
     assert_eq!(hex::encode(encode_sign_request(&req).unwrap()), golden);
@@ -969,6 +971,7 @@ fn review_owned_validates_its_own_input() {
             recipient(i64::MIN, foreign_script(0xbb)),
         ],
         account_fp: None,
+        network: None,
     };
 
     // Must be a clean refusal, not a panic and not a wrapped fee.
@@ -1256,6 +1259,7 @@ fn review_owned_proves_input_ownership() {
         ],
         outputs: vec![recipient(590_000, foreign_script(0xbb))],
         account_fp: None,
+        network: None,
     };
 
     // Structurally fine, and the amounts genuinely check out against the funding
@@ -1473,6 +1477,7 @@ fn shared_funder_package_size_is_the_binding_limit() {
                 .collect(),
             outputs: vec![recipient(1_000_000 * n as i64 - 20_000, script.clone())],
             account_fp: None,
+            network: None,
         };
         encode_sign_request(&req).unwrap()
     };
@@ -1903,6 +1908,7 @@ fn large_input_validate_and_verify_prev_txs_dedup() {
         inputs,
         outputs: vec![recipient(25 * 100_000 - 10_000, foreign_script(0xee))],
         account_fp: None,
+        network: None,
     };
     base.validate().expect("valid 25-input request");
     base.verify_prev_txs()
@@ -1968,6 +1974,7 @@ fn large_input_validate_and_verify_prev_txs_dedup() {
             foreign_script(0xee),
         )],
         account_fp: None,
+        network: None,
     };
     let encoded = encode_sign_request(&full_req).unwrap();
     let decoded = decode_sign_request(&encoded).unwrap();

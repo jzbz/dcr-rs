@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use secp256k1::{ecdsa::Signature, All, Message, PublicKey, Secp256k1, SecretKey};
 
-use crate::address::p2pkh_script;
+use crate::address::{p2pkh_script, parse_stake_script, stake_p2pkh_script, AddressKind};
 use crate::hashing::hash160;
 use crate::sighash::{prefix_hash_all, signature_hash_all_cached, SIGHASH_ALL};
 use crate::tx::MsgTx;
@@ -69,6 +69,37 @@ pub fn sign_p2pkh_input_cached(
     let msg = Message::from_digest(sighash);
     let mut sig: Signature = secp.sign_ecdsa(&msg, secret);
     // Defense in depth — normalize even though sign_ecdsa already produces low-S.
+    sig.normalize_s();
+
+    Ok(build_sig_script(&sig, &compressed_pubkey))
+}
+
+/// Sign input `idx` spending a mature stake-tagged P2PKH output
+/// (`OP_SSTXCHANGE`, `OP_SSGEN`, or `OP_SSRTX` + P2PKH) and return the complete
+/// signature script.
+///
+/// Refuses plain untagged scripts and `OP_SSTX` voting outputs (which only a
+/// vote or revocation may spend).
+pub fn sign_stake_p2pkh_input_cached(
+    secp: &Secp256k1<All>,
+    tx: &MsgTx,
+    idx: usize,
+    prevout_script: &[u8],
+    secret: &SecretKey,
+    prefix_hash: &[u8; 32],
+) -> Result<Vec<u8>, Error> {
+    let (tag, kind, _) = parse_stake_script(prevout_script).ok_or(Error::ScriptMismatch)?;
+    if kind != AddressKind::P2pkh || !tag.is_spendable_as_coin() {
+        return Err(Error::ScriptMismatch);
+    }
+    let compressed_pubkey = PublicKey::from_secret_key(secp, secret).serialize();
+    if prevout_script != stake_p2pkh_script(tag, &hash160(&compressed_pubkey)) {
+        return Err(Error::ScriptMismatch);
+    }
+
+    let sighash = signature_hash_all_cached(tx, idx, prevout_script, prefix_hash)?;
+    let msg = Message::from_digest(sighash);
+    let mut sig: Signature = secp.sign_ecdsa(&msg, secret);
     sig.normalize_s();
 
     Ok(build_sig_script(&sig, &compressed_pubkey))

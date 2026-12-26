@@ -22,6 +22,94 @@ const OP_EQUALVERIFY: u8 = 0x88;
 const OP_EQUAL: u8 = 0x87;
 const OP_CHECKSIG: u8 = 0xac;
 
+/// Standard `OP_RETURN` null-data opcode (`0x6a`).
+pub const OP_RETURN: u8 = 0x6a;
+/// Stake opcode tagging a ticket purchase voting-rights output (`0xba`).
+pub const OP_SSTX: u8 = 0xba;
+/// Stake opcode tagging a vote payout output (`0xbb`).
+pub const OP_SSGEN: u8 = 0xbb;
+/// Stake opcode tagging a revocation payout output (`0xbc`).
+pub const OP_SSRTX: u8 = 0xbc;
+/// Stake opcode tagging a ticket purchase change output (`0xbd`).
+pub const OP_SSTXCHANGE: u8 = 0xbd;
+
+const OP_DATA_30: u8 = 0x1e;
+const OP_PUSHDATA1: u8 = 0x4c;
+const OP_PUSHDATA2: u8 = 0x4d;
+const COMMIT_P2SH_FLAG: u64 = 1 << 63;
+
+/// Decred stake opcode prefix on a stake-tagged P2PKH or P2SH output script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StakeTag {
+    /// Ticket purchase voting rights (`OP_SSTX`, `0xba`).
+    Sstx,
+    /// Vote payout (`OP_SSGEN`, `0xbb`).
+    Ssgen,
+    /// Revocation payout (`OP_SSRTX`, `0xbc`).
+    Ssrtx,
+    /// Ticket purchase change (`OP_SSTXCHANGE`, `0xbd`).
+    SstxChange,
+}
+
+impl StakeTag {
+    /// Consensus opcode byte for this stake tag.
+    pub const fn opcode(self) -> u8 {
+        match self {
+            StakeTag::Sstx => OP_SSTX,
+            StakeTag::Ssgen => OP_SSGEN,
+            StakeTag::Ssrtx => OP_SSRTX,
+            StakeTag::SstxChange => OP_SSTXCHANGE,
+        }
+    }
+
+    /// Decode a consensus stake opcode byte.
+    pub const fn from_opcode(op: u8) -> Option<Self> {
+        match op {
+            OP_SSTX => Some(StakeTag::Sstx),
+            OP_SSGEN => Some(StakeTag::Ssgen),
+            OP_SSRTX => Some(StakeTag::Ssrtx),
+            OP_SSTXCHANGE => Some(StakeTag::SstxChange),
+            _ => None,
+        }
+    }
+
+    /// Whether a stake-tagged P2PKH output with this tag can be spent like a
+    /// regular coin once mature (everything except `OP_SSTX`, which only a vote
+    /// or revocation may spend).
+    pub const fn is_spendable_as_coin(self) -> bool {
+        matches!(
+            self,
+            StakeTag::Ssgen | StakeTag::Ssrtx | StakeTag::SstxChange
+        )
+    }
+}
+
+/// Parsed fields from an `SStx` ticket reward commitment (`OP_RETURN` 30+ byte
+/// push).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SstxCommitment {
+    /// Whether the reward address is P2PKH or P2SH.
+    pub kind: AddressKind,
+    /// 20-byte `hash160` of the reward pubkey or redeem script.
+    pub hash: [u8; 20],
+    /// Committed contribution amount in atoms (P2SH flag bit cleared).
+    pub amount: i64,
+    /// Encoded vote/revocation fee limit exponents (low byte = vote, high byte
+    /// = revocation).
+    pub fee_limits: u16,
+}
+
+impl SstxCommitment {
+    /// The reward address encoded for `network`.
+    pub fn address(&self, network: Network) -> Address {
+        Address {
+            network,
+            kind: self.kind,
+            hash: self.hash,
+        }
+    }
+}
+
 /// The script template an address pays to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AddressKind {
@@ -199,6 +287,117 @@ pub fn p2sh_hash160(script: &[u8]) -> Option<[u8; 20]> {
         Some(h)
     } else {
         None
+    }
+}
+
+/// Build a 26-byte v0 stake-tagged P2PKH script (`<tag> DUP HASH160 <20> EQUALVERIFY CHECKSIG`).
+pub fn stake_p2pkh_script(tag: StakeTag, hash160: &[u8; 20]) -> [u8; 26] {
+    let mut s = [0u8; 26];
+    s[0] = tag.opcode();
+    s[1..26].copy_from_slice(&p2pkh_script(hash160));
+    s
+}
+
+/// Build a 24-byte v0 stake-tagged P2SH script (`<tag> HASH160 <20> EQUAL`).
+pub fn stake_p2sh_script(tag: StakeTag, hash160: &[u8; 20]) -> [u8; 24] {
+    let mut s = [0u8; 24];
+    s[0] = tag.opcode();
+    s[1..24].copy_from_slice(&p2sh_script(hash160));
+    s
+}
+
+/// Parse a v0 stake-tagged P2PKH (26-byte) or P2SH (24-byte) output script.
+pub fn parse_stake_script(script: &[u8]) -> Option<(StakeTag, AddressKind, [u8; 20])> {
+    let (&first, rest) = script.split_first()?;
+    let tag = StakeTag::from_opcode(first)?;
+    if let Some(h) = p2pkh_hash160(rest) {
+        return Some((tag, AddressKind::P2pkh, h));
+    }
+    p2sh_hash160(rest).map(|h| (tag, AddressKind::P2sh, h))
+}
+
+/// Parse a v0 `SStx` ticket reward commitment script (`OP_RETURN <30..=75 bytes>`).
+///
+/// Layout of the pushed payload:
+/// - bytes `0..20`: 20-byte reward `hash160`
+/// - bytes `20..28`: little-endian `u64` amount with MSB (`1 << 63`) marking P2SH
+/// - bytes `28..30`: little-endian `u16` vote/revocation fee limits
+pub fn parse_sstx_commitment(script: &[u8]) -> Option<SstxCommitment> {
+    if script.len() < 32 || script.len() > 77 {
+        return None;
+    }
+    if script[0] != OP_RETURN {
+        return None;
+    }
+    let push_len = script[1] as usize;
+    if !(30..=75).contains(&push_len) || script.len() != 2 + push_len {
+        return None;
+    }
+    let mut hash = [0u8; 20];
+    hash.copy_from_slice(&script[2..22]);
+    let raw_amount = u64::from_le_bytes(script[22..30].try_into().ok()?);
+    let kind = if raw_amount & COMMIT_P2SH_FLAG != 0 {
+        AddressKind::P2sh
+    } else {
+        AddressKind::P2pkh
+    };
+    let amount = (raw_amount & !COMMIT_P2SH_FLAG) as i64;
+    let fee_limits = u16::from_le_bytes(script[30..32].try_into().ok()?);
+    Some(SstxCommitment {
+        kind,
+        hash,
+        amount,
+        fee_limits,
+    })
+}
+
+/// Build a canonical 32-byte `SStx` reward commitment script.
+pub fn build_sstx_commitment_script(
+    kind: AddressKind,
+    hash: &[u8; 20],
+    amount: i64,
+    fee_limits: u16,
+) -> Result<[u8; 32], Error> {
+    if amount < 0 {
+        return Err(Error::InvalidRequest("negative ticket commitment amount"));
+    }
+    let mut raw_amount = amount as u64;
+    if kind == AddressKind::P2sh {
+        raw_amount |= COMMIT_P2SH_FLAG;
+    }
+    let mut s = [0u8; 32];
+    s[0] = OP_RETURN;
+    s[1] = OP_DATA_30;
+    s[2..22].copy_from_slice(hash);
+    s[22..30].copy_from_slice(&raw_amount.to_le_bytes());
+    s[30..32].copy_from_slice(&fee_limits.to_le_bytes());
+    Ok(s)
+}
+
+/// Extract the payload bytes from a canonical v0 `OP_RETURN` null-data script.
+pub fn parse_op_return_data(script: &[u8]) -> Option<&[u8]> {
+    if script.first().copied()? != OP_RETURN {
+        return None;
+    }
+    if script.len() == 1 {
+        return Some(&[]);
+    }
+    let op = script[1];
+    match op {
+        0x00 if script.len() == 2 => Some(&[]),
+        0x01..=0x4b => {
+            let len = op as usize;
+            (script.len() == 2 + len).then_some(&script[2..])
+        }
+        OP_PUSHDATA1 => {
+            let len = *script.get(2)? as usize;
+            (len >= 0x4c && script.len() == 3 + len).then_some(&script[3..])
+        }
+        OP_PUSHDATA2 => {
+            let len = u16::from_le_bytes(script.get(2..4)?.try_into().ok()?) as usize;
+            (len > 0xff && script.len() == 4 + len).then_some(&script[4..])
+        }
+        _ => None,
     }
 }
 
