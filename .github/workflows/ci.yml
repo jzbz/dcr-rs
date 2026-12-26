@@ -22,10 +22,11 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --all-features
-      - run: cargo test --no-default-features
-      - run: cargo test --no-default-features --features mnemonic
-      - run: cargo test --no-default-features --features airgap
-      - run: cargo test --no-default-features --features mnemonic,airgap
+      - run: cargo test --no-default-features --features digest-011
+      - run: cargo test --no-default-features --features digest-011,mnemonic
+      - run: cargo test --no-default-features --features digest-011,airgap
+      - run: cargo test --no-default-features --features digest-011,mnemonic,airgap
+      - run: cargo test --no-default-features --features digest-010,mnemonic,airgap
 
   # `rust-version` is a promise to every consumer of the published crate,
   # and until now nothing checked it: one use of a newer std API, or a
@@ -52,15 +53,17 @@ jobs:
           toolchain: "1.85"
           targets: thumbv7em-none-eabihf
       - run: cargo check --locked --all-targets --all-features
-      - run: cargo check --locked --all-targets --no-default-features
-      - run: cargo check --locked --all-targets --no-default-features --features mnemonic
-      - run: cargo check --locked --all-targets --no-default-features --features airgap
-      - run: cargo check --locked --all-targets --no-default-features --features mnemonic,airgap
+      - run: cargo check --locked --all-targets --no-default-features --features digest-011
+      - run: cargo check --locked --all-targets --no-default-features --features digest-011,mnemonic
+      - run: cargo check --locked --all-targets --no-default-features --features digest-011,airgap
+      - run: cargo check --locked --all-targets --no-default-features --features digest-011,mnemonic,airgap
+      - run: cargo check --locked --all-targets --no-default-features --features digest-010,mnemonic,airgap
       # secp256k1-sys builds C for the target, so the cross-compiler has to be
       # here for the same reason the no-std job installs it. A host-only matrix
       # would miss an MSRV break that only bare metal reaches.
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
-      - run: cargo check --locked --target thumbv7em-none-eabihf --no-default-features --features mnemonic,airgap
+      - run: cargo check --locked --target thumbv7em-none-eabihf --no-default-features --features digest-011,mnemonic,airgap
+      - run: cargo check --locked --target thumbv7em-none-eabihf --no-default-features --features digest-010,mnemonic,airgap
 
   lint:
     runs-on: ubuntu-latest
@@ -108,7 +111,8 @@ jobs:
           toolchain: stable
           targets: thumbv7em-none-eabihf
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
-      - run: cargo check --target thumbv7em-none-eabihf --no-default-features --features mnemonic,airgap
+      - run: cargo check --target thumbv7em-none-eabihf --no-default-features --features digest-011,mnemonic,airgap
+      - run: cargo check --target thumbv7em-none-eabihf --no-default-features --features digest-010,mnemonic,airgap
 
   # A published version is immutable, so a packaging mistake is only fixable
   # by releasing again. Build the .crate and compile it from its own
@@ -140,7 +144,8 @@ jobs:
         with:
           toolchain: "1.97.1"
       - run: cargo doc --no-deps --all-features
-      - run: cargo doc --no-deps --no-default-features
-      - run: cargo doc --no-deps --no-default-features --features mnemonic
-      - run: cargo doc --no-deps --no-default-features --features airgap
-      - run: cargo doc --no-deps --no-default-features --features mnemonic,airgap
+      - run: cargo doc --no-deps --no-default-features --features digest-011
+      - run: cargo doc --no-deps --no-default-features --features digest-011,mnemonic
+      - run: cargo doc --no-deps --no-default-features --features digest-011,airgap
+      - run: cargo doc --no-deps --no-default-features --features digest-011,mnemonic,airgap
+      - run: cargo doc --no-deps --no-default-features --features digest-010,mnemonic,airgap

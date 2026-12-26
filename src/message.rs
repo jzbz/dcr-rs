@@ -80,8 +80,8 @@ pub fn recover_message_pubkey(
     }
     let recid =
         RecoveryId::from_i32(i32::from(signature[0] - min_header)).map_err(|_| Error::Parse)?;
-    let sig = RecoverableSignature::from_compact(&signature[1..], recid)
-        .map_err(|_| Error::Parse)?;
+    let sig =
+        RecoverableSignature::from_compact(&signature[1..], recid).map_err(|_| Error::Parse)?;
     let msg = Message::from_digest(message_hash(message));
     secp.recover_ecdsa(&msg, &sig).map_err(|_| Error::Parse)
 }

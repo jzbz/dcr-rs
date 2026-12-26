@@ -602,7 +602,9 @@ impl SignRequest {
     /// transaction or an `SStx` ticket purchase.
     pub fn tx_kind(&self) -> Result<TxKind, Error> {
         let Some(first) = self.outputs.first() else {
-            return Err(Error::InvalidRequest("transaction has no inputs or outputs"));
+            return Err(Error::InvalidRequest(
+                "transaction has no inputs or outputs",
+            ));
         };
         if first.pk_script.first().copied() == Some(OP_SSTX) {
             self.validate_sstx_structure()?;
@@ -669,9 +671,7 @@ impl SignRequest {
             let commit = parse_sstx_commitment(&commit_out.pk_script)
                 .ok_or(Error::InvalidRequest("malformed SStx commitment script"))?;
             if commit.amount < 0 || commit.amount > MAX_ATOMS {
-                return Err(Error::InvalidRequest(
-                    "SStx commitment amount out of range",
-                ));
+                return Err(Error::InvalidRequest("SStx commitment amount out of range"));
             }
 
             match parse_stake_script(&change_out.pk_script) {
