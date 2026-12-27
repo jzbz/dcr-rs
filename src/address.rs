@@ -316,21 +316,18 @@ pub fn parse_stake_script(script: &[u8]) -> Option<(StakeTag, AddressKind, [u8; 
     p2sh_hash160(rest).map(|h| (tag, AddressKind::P2sh, h))
 }
 
-/// Parse a v0 `SStx` ticket reward commitment script (`OP_RETURN <30..=75 bytes>`).
+/// Parse a canonical 32-byte v0 `SStx` ticket reward commitment script
+/// (`OP_RETURN OP_DATA_30 <30-byte payload>`).
 ///
-/// Layout of the pushed payload:
+/// Layout of the 30-byte pushed payload:
 /// - bytes `0..20`: 20-byte reward `hash160`
 /// - bytes `20..28`: little-endian `u64` amount with MSB (`1 << 63`) marking P2SH
 /// - bytes `28..30`: little-endian `u16` vote/revocation fee limits
+///
+/// Trailing bytes beyond the 30-byte commitment are refused so a hardware
+/// signer cannot blind-sign unreviewed `OP_RETURN` data.
 pub fn parse_sstx_commitment(script: &[u8]) -> Option<SstxCommitment> {
-    if script.len() < 32 || script.len() > 77 {
-        return None;
-    }
-    if script[0] != OP_RETURN {
-        return None;
-    }
-    let push_len = script[1] as usize;
-    if !(30..=75).contains(&push_len) || script.len() != 2 + push_len {
+    if script.len() != 32 || script[0] != OP_RETURN || script[1] != OP_DATA_30 {
         return None;
     }
     let mut hash = [0u8; 20];
@@ -443,5 +440,21 @@ mod tests {
             Some(b)
         );
         assert_eq!(Address::from_script(&[0u8; 25], Network::Mainnet), None);
+    }
+
+    #[test]
+    fn sstx_commitment_rejects_trailing_bytes() {
+        let canonical =
+            build_sstx_commitment_script(AddressKind::P2pkh, &HASH160, 100_000_000, 0x0102)
+                .unwrap();
+        let parsed = parse_sstx_commitment(&canonical).unwrap();
+        assert_eq!(parsed.amount, 100_000_000);
+        assert_eq!(parsed.fee_limits, 0x0102);
+
+        // Append 1 trailing byte inside OP_RETURN push -> must be rejected.
+        let mut padded = canonical.to_vec();
+        padded[1] = 31;
+        padded.push(0xaa);
+        assert!(parse_sstx_commitment(&padded).is_none());
     }
 }

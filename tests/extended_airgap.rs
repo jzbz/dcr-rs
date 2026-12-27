@@ -289,6 +289,38 @@ fn sstx_ticket_purchase_review_and_signing() {
         Err(Error::InvalidRequest(_))
     ));
 
+    // Under-committed SStx (commit < input - change) must fail consensus check.
+    let mut under_commit = req.clone();
+    under_commit.outputs[1].pk_script =
+        build_sstx_commitment_script(AddressKind::P2pkh, &reward_hash, commit_amount - 1, 0)
+            .unwrap()
+            .to_vec();
+    assert!(matches!(
+        under_commit.validate(),
+        Err(Error::InvalidRequest(_))
+    ));
+
+    // Zero-contribution / zero-amount commitment must fail.
+    let mut zero_commit = req.clone();
+    zero_commit.outputs[1].pk_script =
+        build_sstx_commitment_script(AddressKind::P2pkh, &reward_hash, 0, 0)
+            .unwrap()
+            .to_vec();
+    zero_commit.outputs[2].value = input_val;
+    assert!(matches!(
+        zero_commit.validate(),
+        Err(Error::InvalidRequest(_))
+    ));
+
+    // ReviewSummary::inputs reports the proven input address & value.
+    assert_eq!(
+        summary.inputs,
+        vec![(
+            Address::from_pubkey(&in_pk, Network::Mainnet).encode(),
+            input_val
+        )]
+    );
+
     let signed = sign_request(&secp, &m, &req).unwrap();
     verify_signed_p2pkh_inputs(&secp, &signed, &[in_script]);
 }
@@ -335,6 +367,13 @@ fn spending_mature_stake_tree_outputs_and_refusing_op_sstx() {
         };
         let summary = req.review_owned(&secp, &acct_pub).unwrap();
         assert_eq!(summary.tx_kind, TxKind::Regular);
+        assert_eq!(
+            summary.inputs,
+            vec![(
+                Address::from_pubkey(&pk, Network::Mainnet).encode(),
+                1_000_000
+            )]
+        );
         let signed = sign_request(&secp, &m, &req).unwrap();
         verify_signed_p2pkh_inputs(&secp, &signed, &[prev_script]);
     }
@@ -406,4 +445,88 @@ fn airgap_message_sign_request_roundtrip_and_signing() {
         let addr = Address::decode_for(&review.address, net).unwrap();
         assert!(verify_message(&secp, &addr, &req.message, &sig).unwrap());
     }
+}
+
+#[test]
+fn review_owned_rejects_wrong_account_key_depth_or_child_number() {
+    let secp = Secp256k1::new();
+    let m = master_for(Network::Mainnet);
+    let acct0 = m.account_key(&secp, 0).unwrap().neuter(&secp);
+    let acct1 = m.account_key(&secp, 1).unwrap().neuter(&secp);
+    let master_pub = m.neuter(&secp);
+    let branch_pub = acct0.derive_child(&secp, BRANCH_EXTERNAL).unwrap();
+
+    // MessageSignRequest targeting account 1 without account_fp:
+    let msg_req = MessageSignRequest {
+        format_version: MESSAGE_FORMAT_VERSION,
+        network: Network::Mainnet.airgap_id(),
+        account: 1,
+        branch: BRANCH_EXTERNAL,
+        index: 0,
+        message: b"account binding check".to_vec(),
+        account_fp: None,
+    };
+    assert_eq!(
+        msg_req.review_owned(&secp, &acct0),
+        Err(Error::AccountMismatch)
+    );
+    assert!(matches!(
+        msg_req.review_owned(&secp, &master_pub),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        msg_req.review_owned(&secp, &branch_pub),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(msg_req.review_owned(&secp, &acct1).is_ok());
+
+    // SignRequest targeting account 1 without account_fp:
+    let pk1 = acct1.pubkey_at(&secp, BRANCH_EXTERNAL, 0).unwrap();
+    let script1 = p2pkh_script(&hash160(&pk1)).to_vec();
+    let (prev_hash, prev_prefix) = funding_for(500_000, &script1);
+    let tx_req = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 1,
+        lock_time: 0,
+        expiry: 0,
+        inputs: vec![InputMeta {
+            prev_hash,
+            prev_index: 0,
+            tree: 0,
+            sequence: MAX_TX_IN_SEQUENCE,
+            value_in: 500_000,
+            branch: BRANCH_EXTERNAL,
+            index: 0,
+            prev_script: script1,
+            prev_tx_prefix: Some(prev_prefix),
+        }],
+        outputs: vec![OutputMeta {
+            value: 495_000,
+            version: 0,
+            pk_script: p2pkh_script(&[0x55; 20]).to_vec(),
+            is_change: false,
+            branch: None,
+            index: None,
+        }],
+        account_fp: None,
+        network: None,
+    };
+    assert_eq!(
+        tx_req.review_owned(&secp, &acct0),
+        Err(Error::AccountMismatch)
+    );
+    assert_eq!(
+        tx_req.check_owned_inputs(&secp, &acct0),
+        Err(Error::AccountMismatch)
+    );
+    assert!(matches!(
+        tx_req.review_owned(&secp, &master_pub),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        tx_req.review_owned(&secp, &branch_pub),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(tx_req.review_owned(&secp, &acct1).is_ok());
 }

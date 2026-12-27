@@ -4,8 +4,10 @@
 //! Scope: the consensus-critical byte formats and key handling a wallet or
 //! signer needs — BLAKE-256, base58check addresses, BIP32 HD keys with Decred
 //! serialization (`dprv`/`dpub`), the transaction wire format, the Decred
-//! signature hash, and low-S ECDSA P2PKH signing. No networking, no staking,
-//! no transaction-construction policy.
+//! signature hash, low-S ECDSA P2PKH signing (regular and mature stake-tree
+//! outputs), `SStx` ticket purchase air-gap review/signing, and compact
+//! recoverable Decred message signing. No networking, VSP/mixing protocols, or
+//! transaction-construction policy.
 //!
 //! EC math, HMAC/SHA/RIPEMD, BIP39 wordlists, base58 and CBOR are delegated to
 //! widely used crates. The only Decred-specific cryptographic primitive vendored

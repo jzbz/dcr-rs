@@ -172,7 +172,8 @@ pub struct InputMeta {
     /// Prevout output index.
     #[n(1)]
     pub prev_index: u32,
-    /// Prevout tree (0 = regular, the only tree we sign).
+    /// Prevout tree (0 = regular, 1 = mature stake-tree outputs such as
+    /// `OP_SSTXCHANGE`, `OP_SSGEN`, or `OP_SSRTX`).
     #[n(2)]
     pub tree: u8,
     /// Input sequence number.
@@ -486,6 +487,9 @@ pub struct ReviewSummary {
     pub network: Network,
     /// BIP44 account index the transaction spends from.
     pub account: u32,
+    /// Verified input `(address, value_in)` pairs, derived from each input's
+    /// proven `prev_script`.
+    pub inputs: Vec<(String, i64)>,
     /// Regular spend vs `SStx` ticket purchase.
     pub tx_kind: TxKind,
     /// Standard zero-value `OP_RETURN` data payloads on regular transactions.
@@ -670,7 +674,7 @@ impl SignRequest {
             }
             let commit = parse_sstx_commitment(&commit_out.pk_script)
                 .ok_or(Error::InvalidRequest("malformed SStx commitment script"))?;
-            if commit.amount < 0 || commit.amount > MAX_ATOMS {
+            if commit.amount <= 0 || commit.amount > MAX_ATOMS {
                 return Err(Error::InvalidRequest("SStx commitment amount out of range"));
             }
 
@@ -690,14 +694,14 @@ impl SignRequest {
             }
 
             let contrib = (self.inputs[pair_idx].value_in as i128) - (change_out.value as i128);
-            if contrib < 0 {
+            if contrib <= 0 {
                 return Err(Error::InvalidRequest(
-                    "SStx change output exceeds its paired input",
+                    "SStx change output must leave a positive input contribution",
                 ));
             }
-            if (commit.amount as i128) > contrib {
+            if (commit.amount as i128) != contrib {
                 return Err(Error::InvalidRequest(
-                    "SStx commitment amount exceeds input contribution",
+                    "SStx commitment amount must equal input minus change",
                 ));
             }
             total_commit += commit.amount as i128;
@@ -1105,11 +1109,7 @@ impl SignRequest {
     ) -> Result<ReviewSummary, Error> {
         self.validate()?;
         let network = self.resolved_network()?;
-        if network != account.network {
-            return Err(Error::InvalidRequest(
-                "request network does not match account key network",
-            ));
-        }
+        check_account_key(account, network, self.account)?;
         self.check_account_fp(account)?;
         let tx_kind = self.tx_kind()?;
         let mut cache = BranchPubCache::new(secp, account);
@@ -1121,6 +1121,26 @@ impl SignRequest {
                 .map(|a| a.encode())
                 .unwrap_or_else(|| format!("<non-standard script: {}>", hex_lower(script)))
         };
+
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|inp| {
+                let addr = Address::from_script(&inp.prev_script, network)
+                    .or_else(|| {
+                        parse_stake_script(&inp.prev_script).map(|(_, kind, hash)| Address {
+                            network,
+                            kind,
+                            hash,
+                        })
+                    })
+                    .map(|a| a.encode())
+                    .unwrap_or_else(|| {
+                        format!("<non-standard script: {}>", hex_lower(&inp.prev_script))
+                    });
+                (addr, inp.value_in)
+            })
+            .collect();
 
         let mut recipients = Vec::new();
         let mut change = Vec::new();
@@ -1207,6 +1227,7 @@ impl SignRequest {
             has_nonfinal_sequence: self.inputs.iter().any(|i| i.sequence != MAX_TX_IN_SEQUENCE),
             network,
             account: self.account,
+            inputs,
             tx_kind,
             op_returns,
             ticket,
@@ -1222,17 +1243,34 @@ impl SignRequest {
     ) -> Result<(), Error> {
         self.validate()?;
         let network = self.resolved_network()?;
-        if network != account.network {
-            return Err(Error::InvalidRequest(
-                "request network does not match account key network",
-            ));
-        }
+        check_account_key(account, network, self.account)?;
         self.check_account_fp(account)?;
         let tx_kind = self.tx_kind()?;
         let mut cache = BranchPubCache::new(secp, account);
         self.prove_owned_inputs_with_cache(&mut cache)?;
         self.prove_change_outputs_with_cache(tx_kind, &mut cache)
     }
+}
+
+fn check_account_key(
+    account: &ExtPubKey,
+    req_network: Network,
+    req_account: u32,
+) -> Result<(), Error> {
+    if req_network != account.network {
+        return Err(Error::InvalidRequest(
+            "request network does not match account key network",
+        ));
+    }
+    if account.depth != 3 {
+        return Err(Error::InvalidRequest(
+            "expected a BIP44 account-level extended public key",
+        ));
+    }
+    if account.child_number != (req_account | crate::hd::HARDENED) {
+        return Err(Error::AccountMismatch);
+    }
+    Ok(())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1460,11 +1498,7 @@ impl MessageSignRequest {
     ) -> Result<MessageReviewSummary, Error> {
         self.validate()?;
         let network = self.resolved_network()?;
-        if network != account.network {
-            return Err(Error::InvalidRequest(
-                "request network does not match account key network",
-            ));
-        }
+        check_account_key(account, network, self.account)?;
         self.check_account_fp(account)?;
         let pubkey = account.pubkey_at(secp, self.branch, self.index)?;
         let address = Address::from_pubkey(&pubkey, network).encode();

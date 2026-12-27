@@ -42,12 +42,16 @@ existing `Cargo.lock`; the advisory is what reaches those builds.
 drop. BIP32 HMAC outputs, the BIP39 seed this crate expands, and the buffers
 used to serialize and parse `dprv` strings are overwritten once used, as are
 the buffers `Address::decode` uses, which a `dprv` pasted in place of an
-address also passes through. The
-HMAC-SHA512 implementation that processes seeds and parent secrets wipes its
-hash states, block buffer and output on drop, but not temporaries inside its
-own functions, such as the padded key, the inner hash and SHA-512's message
-schedule, which holds each block it hashes, the seed or a parent private key
-among them. None of that reaches copies made elsewhere: a value a by-value
+address also passes through. The HMAC-SHA512 implementation that processes seeds and parent secrets wipes its
+hash states, block buffer and output on drop under the default `digest-011`
+feature, but not temporaries inside its own functions, such as the padded key,
+the inner hash and SHA-512's message schedule, which holds each block it hashes,
+the seed or a parent private key among them. When built with the optional
+`digest-010` compatibility feature (which selects `sha2 0.10`, `hmac 0.12`, and
+`ripemd 0.1` for workspaces pinning pre-release digest 0.11 crates), those older
+hasher structs have no `zeroize` feature, so internal hash states are not wiped
+on drop (this crate still overwrites its own 64-byte HMAC output buffer `i`
+before returning). None of that reaches copies made elsewhere: a value a by-value
 call has already copied, the internal state of the PBKDF2 implementation that
 expands mnemonics, or the `dprv` string `to_base58` returns, which is the
 caller's to wipe. It shrinks the window; it does not close it.
@@ -93,8 +97,11 @@ is ignored when it is a dependency.
 
 ### Out of scope
 
-Networking and RPC, staking, mixing, and transaction-construction policy (coin
-selection, fees, change). Only P2PKH inputs under SigHashAll are signed.
+Networking and RPC, VSP coordination, mixing, and transaction-construction
+policy (coin selection, fees, change). Only P2PKH inputs (regular tree 0 and
+mature stake-tree `OP_SSTXCHANGE`/`OP_SSGEN`/`OP_SSRTX` outputs) under
+SigHashAll, `SStx` ticket purchase review/signing, and compact recoverable
+message signing are supported.
 
 ## Supported versions
 
