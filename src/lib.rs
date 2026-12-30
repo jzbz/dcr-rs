@@ -30,6 +30,15 @@
 //! * `mnemonic` (default) — BIP39 seed expansion ([`hd::ExtPrivKey::from_entropy`]).
 //! * `airgap` (default) — the CBOR air-gapped signing package shared with the
 //!   KeyOS and Keystone Decred signers ([`airgap`]).
+//! * `digest-011` (default) — `sha2 0.11`, `hmac 0.13`, and `ripemd 0.2` with
+//!   `zeroize`-on-drop hash/HMAC state.
+//! * `digest-010` — optional legacy digest backend (`sha2 0.10`, `hmac 0.12`,
+//!   `ripemd 0.1`) for workspaces pinning pre-release digest 0.11 crates; note
+//!   that those older hash/HMAC states are not wiped on drop.
+//!
+//! Exactly one digest backend must be active: `default-features = false` builds
+//! must enable either `digest-011` or `digest-010` (for example,
+//! `default-features = false, features = ["digest-011", "airgap"]`).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -140,6 +149,9 @@ pub use airgap::{
     TicketPurchaseSummary, TxKind, FORMAT_VERSION, MESSAGE_FORMAT_VERSION,
 };
 pub use amount::{format_amount, ATOMS_PER_DCR};
-pub use hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL, HARDENED};
+pub use hd::{
+    EphemeralSecret, ExtPrivKey, ExtPubKey, PrivBranchDeriver, PubBranchDeriver, BRANCH_EXTERNAL,
+    BRANCH_INTERNAL, HARDENED,
+};
 pub use network::Network;
 pub use tx::{MsgTx, OutPoint, TxIn, TxOut};

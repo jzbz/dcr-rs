@@ -499,6 +499,10 @@ impl ExtPrivKey {
     /// cannot do for a hardened index. Rejecting them here keeps the private and
     /// public sides of the wallet in agreement instead of silently producing a
     /// key the companion can never see.
+    ///
+    /// When deriving many indices on the same branch, prefer
+    /// [`Self::branch_deriver`] so the branch step, public key, and HMAC key
+    /// setup happen once instead of on every index.
     pub fn address_key(
         &self,
         secp: &Secp256k1<All>,
@@ -509,6 +513,24 @@ impl ExtPrivKey {
             return Err(Error::HardenedIndex);
         }
         self.derive_path(secp, &[branch, index])
+    }
+
+    /// Build a reusable non-hardened leaf deriver for `branch` below this
+    /// (account-level) key.
+    ///
+    /// Derives `.../branch` and initializes the branch's HMAC-SHA512 state once
+    /// so repeated calls to [`PrivBranchDeriver::derive_secret`] pay only a
+    /// single cloned HMAC finalization and scalar tweak per index.
+    pub fn branch_deriver(
+        &self,
+        secp: &Secp256k1<All>,
+        branch: u32,
+    ) -> Result<PrivBranchDeriver, Error> {
+        if branch >= HARDENED {
+            return Err(Error::HardenedIndex);
+        }
+        let branch_key = self.derive_child_step(secp, branch, false, None, false)?;
+        Ok(PrivBranchDeriver::from_branch_key(secp, branch_key))
     }
 
     /// The neutered (watch-only) extended public key. Carries no private
@@ -713,6 +735,10 @@ impl ExtPubKey {
     }
 
     /// Compressed pubkey at `branch/index` below this (account-level) key.
+    ///
+    /// When scanning or deriving many indices on the same branch, prefer
+    /// [`Self::branch_deriver`] so the `account -> branch` EC multiplication
+    /// and HMAC key setup happen once.
     pub fn pubkey_at(
         &self,
         secp: &Secp256k1<All>,
@@ -723,6 +749,22 @@ impl ExtPubKey {
         Ok(branch_key
             .derive_child_step(secp, index, false)?
             .compressed_pubkey())
+    }
+
+    /// Build a reusable non-hardened leaf deriver for `branch` below this
+    /// (account-level) public key.
+    ///
+    /// Caches the branch public point, compressed serialization, and pre-keyed
+    /// HMAC-SHA512 state so gap-limit scanning and watch-only derivation skip
+    /// repeated branch EC multiplications, HMAC key padding, and unused
+    /// parent-fingerprint `hash160` hashing.
+    pub fn branch_deriver(
+        &self,
+        secp: &Secp256k1<All>,
+        branch: u32,
+    ) -> Result<PubBranchDeriver, Error> {
+        let branch_key = self.derive_child_step(secp, branch, false)?;
+        Ok(PubBranchDeriver::new(&branch_key))
     }
 
     /// P2PKH address for this key on its network.
@@ -770,17 +812,18 @@ impl ExtPubKey {
 }
 
 /// Ephemeral derived child secret key wiped on drop via `non_secure_erase`.
-#[cfg(feature = "airgap")]
-pub(crate) struct EphemeralSecret(SecretKey);
+///
+/// Deliberately implements neither `Debug`, `Display`, nor `Clone` so callers
+/// do not accidentally log or duplicate raw private scalars.
+pub struct EphemeralSecret(SecretKey);
 
-#[cfg(feature = "airgap")]
 impl EphemeralSecret {
-    pub(crate) fn as_secret(&self) -> &SecretKey {
+    /// Borrow the underlying secp256k1 secret key.
+    pub fn as_secret(&self) -> &SecretKey {
         &self.0
     }
 }
 
-#[cfg(feature = "airgap")]
 impl Drop for EphemeralSecret {
     fn drop(&mut self) {
         self.0.non_secure_erase();
@@ -789,18 +832,25 @@ impl Drop for EphemeralSecret {
 
 /// Pre-keyed non-hardened child secret deriver for a private branch key.
 ///
-/// Caches the branch `ExtPrivKey` and an `HmacSha512` state already initialized
-/// with `(branch.chain_code, branch_pubkey)` so repeated leaf derivations clone
-/// the pre-keyed HMAC state and absorb only the 4-byte child index without
-/// recomputing HMAC key padding or an unused parent fingerprint.
-#[cfg(feature = "airgap")]
-pub(crate) struct PrivBranchDeriver {
+/// Caches the branch [`ExtPrivKey`] and an `HmacSha512` state already
+/// initialized with `(branch.chain_code, branch_pubkey)` so repeated leaf
+/// derivations clone the pre-keyed HMAC state and absorb only the 4-byte child
+/// index without recomputing HMAC key padding, parent pubkey serialization, or
+/// an unused parent fingerprint.
+///
+/// Deliberately implements neither `Debug` nor `Display`.
+pub struct PrivBranchDeriver {
     branch: ExtPrivKey,
     hmac_prefix: HmacSha512,
 }
 
-#[cfg(feature = "airgap")]
 impl PrivBranchDeriver {
+    /// Initialize a leaf deriver from an already-derived private branch key.
+    pub fn from_branch_key(secp: &Secp256k1<All>, branch: ExtPrivKey) -> Self {
+        let branch_pubkey = branch.compressed_pubkey(secp);
+        Self::new(branch, &branch_pubkey)
+    }
+
     pub(crate) fn new(branch: ExtPrivKey, branch_pubkey: &[u8; 33]) -> Self {
         let mut hmac_prefix = HmacSha512::new_from_slice(&branch.chain_code).expect("hmac key");
         hmac_prefix.update(branch_pubkey);
@@ -810,7 +860,13 @@ impl PrivBranchDeriver {
         }
     }
 
-    pub(crate) fn derive_secret(&self, index: u32) -> Result<EphemeralSecret, Error> {
+    /// Network of the underlying branch key.
+    pub fn network(&self) -> Network {
+        self.branch.network
+    }
+
+    /// Derive the non-hardened leaf secret at `index`.
+    pub fn derive_secret(&self, index: u32) -> Result<EphemeralSecret, Error> {
         if index >= HARDENED {
             return Err(Error::HardenedIndex);
         }
@@ -831,27 +887,29 @@ impl PrivBranchDeriver {
     }
 }
 
-/// Pre-keyed non-hardened child public-key deriver for a public branch key.
+/// Pre-keyed non-hardened child public-key deriver for a watch-only branch key.
 ///
 /// Caches the branch curve point, its compressed serialization, and an
 /// `HmacSha512` state already initialized with `(branch.chain_code, pubkey)`
 /// so repeated leaf derivations skip HMAC key setup, parent re-serialization,
 /// and unused parent-fingerprint `hash160` hashing.
-#[cfg(feature = "airgap")]
-pub(crate) struct PubBranchDeriver {
+#[derive(Clone)]
+pub struct PubBranchDeriver {
+    network: Network,
     public_key: PublicKey,
     compressed: [u8; 33],
     depth: u8,
     hmac_prefix: HmacSha512,
 }
 
-#[cfg(feature = "airgap")]
 impl PubBranchDeriver {
-    pub(crate) fn new(branch: &ExtPubKey) -> Self {
+    /// Initialize a leaf deriver from an already-derived public branch key.
+    pub fn new(branch: &ExtPubKey) -> Self {
         let compressed = branch.compressed_pubkey();
         let mut hmac_prefix = HmacSha512::new_from_slice(&branch.chain_code).expect("hmac key");
         hmac_prefix.update(&compressed);
         PubBranchDeriver {
+            network: branch.network,
             public_key: branch.public_key,
             compressed,
             depth: branch.depth,
@@ -859,15 +917,18 @@ impl PubBranchDeriver {
         }
     }
 
-    pub(crate) fn compressed_pubkey(&self) -> &[u8; 33] {
+    /// Network of the underlying branch key.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Compressed 33-byte public key of the branch itself.
+    pub fn compressed_pubkey(&self) -> &[u8; 33] {
         &self.compressed
     }
 
-    pub(crate) fn derive_pubkey(
-        &self,
-        secp: &Secp256k1<All>,
-        index: u32,
-    ) -> Result<[u8; 33], Error> {
+    /// Derive the 33-byte compressed public key at non-hardened child `index`.
+    pub fn derive_pubkey(&self, secp: &Secp256k1<All>, index: u32) -> Result<[u8; 33], Error> {
         if index >= HARDENED {
             return Err(Error::HardenedFromPublic);
         }
@@ -885,6 +946,14 @@ impl PubBranchDeriver {
         })();
         i.zeroize();
         pubkey
+    }
+
+    /// Derive the P2PKH [`Address`] at non-hardened child `index`.
+    pub fn derive_address(&self, secp: &Secp256k1<All>, index: u32) -> Result<Address, Error> {
+        Ok(Address::from_pubkey(
+            &self.derive_pubkey(secp, index)?,
+            self.network,
+        ))
     }
 }
 
