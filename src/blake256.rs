@@ -103,63 +103,10 @@ impl Blake256 {
     /// edge case).
     fn compress(&mut self, block: &[u8; BLOCK_LEN], counter: u64) {
         let mut m = [0u32; 16];
-        for i in 0..16 {
-            m[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = read_be_u32(block, i * 4);
         }
-
-        let t0 = counter as u32;
-        let t1 = (counter >> 32) as u32;
-
-        // salt is always zero in Decred's usage.
-        let mut v = [0u32; 16];
-        v[..8].copy_from_slice(&self.h);
-        v[8] = C[0];
-        v[9] = C[1];
-        v[10] = C[2];
-        v[11] = C[3];
-        v[12] = C[4] ^ t0;
-        v[13] = C[5] ^ t0;
-        v[14] = C[6] ^ t1;
-        v[15] = C[7] ^ t1;
-
-        #[inline(always)]
-        fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-            v[d] = (v[d] ^ v[a]).rotate_right(16);
-            v[c] = v[c].wrapping_add(v[d]);
-            v[b] = (v[b] ^ v[c]).rotate_right(12);
-            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-            v[d] = (v[d] ^ v[a]).rotate_right(8);
-            v[c] = v[c].wrapping_add(v[d]);
-            v[b] = (v[b] ^ v[c]).rotate_right(7);
-        }
-
-        #[rustfmt::skip]
-        fn rounds(v: &mut [u32; 16], m: &[u32; 16]) {
-            for r in 0..14 {
-                let s = &SIGMA[r % 10];
-                // Each G mixes in m[s[2i]] ^ C[s[2i+1]] then m[s[2i+1]] ^ C[s[2i]].
-                g(v, 0, 4,  8, 12, m[s[0]]  ^ C[s[1]],  m[s[1]]  ^ C[s[0]]);
-                g(v, 1, 5,  9, 13, m[s[2]]  ^ C[s[3]],  m[s[3]]  ^ C[s[2]]);
-                g(v, 2, 6, 10, 14, m[s[4]]  ^ C[s[5]],  m[s[5]]  ^ C[s[4]]);
-                g(v, 3, 7, 11, 15, m[s[6]]  ^ C[s[7]],  m[s[7]]  ^ C[s[6]]);
-                g(v, 0, 5, 10, 15, m[s[8]]  ^ C[s[9]],  m[s[9]]  ^ C[s[8]]);
-                g(v, 1, 6, 11, 12, m[s[10]] ^ C[s[11]], m[s[11]] ^ C[s[10]]);
-                g(v, 2, 7,  8, 13, m[s[12]] ^ C[s[13]], m[s[13]] ^ C[s[12]]);
-                g(v, 3, 4,  9, 14, m[s[14]] ^ C[s[15]], m[s[15]] ^ C[s[14]]);
-            }
-        }
-        rounds(&mut v, &m);
-
-        for i in 0..8 {
-            // salt == 0, so the salt XOR terms vanish.
-            self.h[i] ^= v[i] ^ v[i + 8];
-        }
+        compress_words(&mut self.h, &m, counter);
     }
 
     /// Absorb message bytes. May be called any number of times.
@@ -248,16 +195,251 @@ impl Blake256 {
             tail.zeroize();
         }
 
-        let mut out = [0u8; OUT_LEN];
-        for i in 0..8 {
-            out[i * 4..i * 4 + 4].copy_from_slice(&self.h[i].to_be_bytes());
-        }
-        out
+        digest_from_words(&self.h)
     }
 }
 
+/// Compress 16 big-endian message words into `h`.
+///
+/// The fourteen rounds are unrolled with each round's permutation row bound as
+/// a constant so message and round-constant indices are compile-time constants,
+/// while `#[inline(never)]` keeps a single copy in `.text` across `Blake256`,
+/// `sum256`, `sum256_33`, and `sum256_68` for flash-constrained `no_std`
+/// targets.
+#[inline(never)]
+fn compress_words(h: &mut [u32; 8], m: &[u32; 16], counter: u64) {
+    let t0 = counter as u32;
+    let t1 = (counter >> 32) as u32;
+
+    // salt is always zero in Decred's usage.
+    let [mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7] = *h;
+    let mut v8 = C[0];
+    let mut v9 = C[1];
+    let mut v10 = C[2];
+    let mut v11 = C[3];
+    let mut v12 = C[4] ^ t0;
+    let mut v13 = C[5] ^ t0;
+    let mut v14 = C[6] ^ t1;
+    let mut v15 = C[7] ^ t1;
+
+    macro_rules! g {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+            $a = $a.wrapping_add($b).wrapping_add($x);
+            $d = ($d ^ $a).rotate_right(16);
+            $c = $c.wrapping_add($d);
+            $b = ($b ^ $c).rotate_right(12);
+            $a = $a.wrapping_add($b).wrapping_add($y);
+            $d = ($d ^ $a).rotate_right(8);
+            $c = $c.wrapping_add($d);
+            $b = ($b ^ $c).rotate_right(7);
+        };
+    }
+
+    #[rustfmt::skip]
+    macro_rules! round {
+        ($r:expr) => {{
+            const S: &[usize; 16] = &SIGMA[$r];
+            g!(v0, v4, v8,  v12, m[S[0]]  ^ C[S[1]],  m[S[1]]  ^ C[S[0]]);
+            g!(v1, v5, v9,  v13, m[S[2]]  ^ C[S[3]],  m[S[3]]  ^ C[S[2]]);
+            g!(v2, v6, v10, v14, m[S[4]]  ^ C[S[5]],  m[S[5]]  ^ C[S[4]]);
+            g!(v3, v7, v11, v15, m[S[6]]  ^ C[S[7]],  m[S[7]]  ^ C[S[6]]);
+            g!(v0, v5, v10, v15, m[S[8]]  ^ C[S[9]],  m[S[9]]  ^ C[S[8]]);
+            g!(v1, v6, v11, v12, m[S[10]] ^ C[S[11]], m[S[11]] ^ C[S[10]]);
+            g!(v2, v7, v8,  v13, m[S[12]] ^ C[S[13]], m[S[13]] ^ C[S[12]]);
+            g!(v3, v4, v9,  v14, m[S[14]] ^ C[S[15]], m[S[15]] ^ C[S[14]]);
+        }};
+    }
+
+    round!(0);
+    round!(1);
+    round!(2);
+    round!(3);
+    round!(4);
+    round!(5);
+    round!(6);
+    round!(7);
+    round!(8);
+    round!(9);
+    round!(0);
+    round!(1);
+    round!(2);
+    round!(3);
+
+    h[0] ^= v0 ^ v8;
+    h[1] ^= v1 ^ v9;
+    h[2] ^= v2 ^ v10;
+    h[3] ^= v3 ^ v11;
+    h[4] ^= v4 ^ v12;
+    h[5] ^= v5 ^ v13;
+    h[6] ^= v6 ^ v14;
+    h[7] ^= v7 ^ v15;
+}
+
+#[inline(always)]
+fn read_be_u32(slice: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        slice[offset],
+        slice[offset + 1],
+        slice[offset + 2],
+        slice[offset + 3],
+    ])
+}
+
+#[inline(always)]
+fn digest_from_words(h: &[u32; 8]) -> [u8; OUT_LEN] {
+    let mut out = [0u8; OUT_LEN];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// One-shot BLAKE-256 over a public 33-byte compressed public key without
+/// staging through a `Blake256` struct or zeroizing public key bytes.
+pub(crate) fn sum256_33(data: &[u8; 33]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let m = [
+        read_be_u32(data, 0),
+        read_be_u32(data, 4),
+        read_be_u32(data, 8),
+        read_be_u32(data, 12),
+        read_be_u32(data, 16),
+        read_be_u32(data, 20),
+        read_be_u32(data, 24),
+        read_be_u32(data, 28),
+        u32::from_be_bytes([data[32], 0x80, 0, 0]),
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        33 * 8,
+    ];
+    compress_words(&mut h, &m, 33 * 8);
+    digest_from_words(&h)
+}
+
+/// One-shot BLAKE-256 over a public 68-byte final sighash preimage
+/// (`LE32(hashType) ‖ prefixHash ‖ witnessHash`).
+pub(crate) fn sum256_68(data: &[u8; 68]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let mut m0 = [0u32; 16];
+    for (i, word) in m0.iter_mut().enumerate() {
+        *word = read_be_u32(data, i * 4);
+    }
+    compress_words(&mut h, &m0, 512);
+    let m1 = [
+        read_be_u32(data, 64),
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        68 * 8,
+    ];
+    compress_words(&mut h, &m1, 68 * 8);
+    digest_from_words(&h)
+}
+
 /// One-shot BLAKE-256.
+///
+/// Short inputs (`<= 119` bytes, covering addresses, compressed keys, extended
+/// keys, and small witness hashes) bypass the incremental `Blake256` state
+/// while preserving the same zeroize-on-exit discipline for buffers and
+/// chaining state because callers hash secret material (such as `dprv` keys in
+/// [`crate::hd`]) through this function.
 pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
+    use zeroize::Zeroize;
+
+    let len = data.len();
+    if len <= 55 {
+        let mut h = IV;
+        let mut last = [0u8; BLOCK_LEN];
+        last[..len].copy_from_slice(data);
+        last[len] = 0x80;
+        last[55] |= 0x01;
+        let total_bits = (len as u64) * 8;
+        last[56..].copy_from_slice(&total_bits.to_be_bytes());
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = read_be_u32(&last, i * 4);
+        }
+        compress_words(&mut h, &m, total_bits);
+        let out = digest_from_words(&h);
+        last.zeroize();
+        m.zeroize();
+        h.zeroize();
+        return out;
+    }
+    if len <= 119 {
+        let mut h = IV;
+        let total_bits = (len as u64) * 8;
+        if len < 64 {
+            let mut b0 = [0u8; BLOCK_LEN];
+            b0[..len].copy_from_slice(data);
+            b0[len] = 0x80;
+            let mut m0 = [0u32; 16];
+            for (i, word) in m0.iter_mut().enumerate() {
+                *word = read_be_u32(&b0, i * 4);
+            }
+            compress_words(&mut h, &m0, total_bits);
+            let tail = [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x0000_0001,
+                0,
+                total_bits as u32,
+            ];
+            compress_words(&mut h, &tail, 0);
+            b0.zeroize();
+            m0.zeroize();
+        } else {
+            let mut m0 = [0u32; 16];
+            for (i, word) in m0.iter_mut().enumerate() {
+                *word = read_be_u32(data, i * 4);
+            }
+            compress_words(&mut h, &m0, 512);
+            let rem = len - 64;
+            let mut b1 = [0u8; BLOCK_LEN];
+            b1[..rem].copy_from_slice(&data[64..]);
+            b1[rem] = 0x80;
+            b1[55] |= 0x01;
+            b1[56..].copy_from_slice(&total_bits.to_be_bytes());
+            let mut m1 = [0u32; 16];
+            for (i, word) in m1.iter_mut().enumerate() {
+                *word = read_be_u32(&b1, i * 4);
+            }
+            let counter = if rem == 0 { 0 } else { total_bits };
+            compress_words(&mut h, &m1, counter);
+            m0.zeroize();
+            b1.zeroize();
+            m1.zeroize();
+        }
+        let out = digest_from_words(&h);
+        h.zeroize();
+        return out;
+    }
     let mut st = Blake256::new();
     st.update(data);
     st.finalize()
@@ -266,7 +448,11 @@ pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
 /// `blake256(blake256(x))` — used by the base58check checksum. Not by the txid:
 /// [`crate::tx::MsgTx::tx_hash`] is a single `blake256` over the prefix.
 pub fn sum256d(data: &[u8]) -> [u8; OUT_LEN] {
-    sum256(&sum256(data))
+    use zeroize::Zeroize;
+    let mut first = sum256(data);
+    let out = sum256(&first);
+    first.zeroize();
+    out
 }
 
 #[cfg(test)]
@@ -406,5 +592,48 @@ mod tests {
             hex(&sum256(&[0u8])),
             "0ce8d4ef4dd7cd8d62dfded9d4edb0a774ae6a41929a74da23109e8f11139c87"
         );
+    }
+
+    #[test]
+    fn short_sum256_and_fixed_helpers_match_incremental() {
+        for n in 0..=140 {
+            let data = pattern(n);
+            let mut st = Blake256::new();
+            st.update(&data);
+            assert_eq!(sum256(&data), st.finalize(), "sum256 len={n}");
+        }
+
+        let pk33: [u8; 33] = core::array::from_fn(|i| (i * 17 + 3) as u8);
+        let mut st = Blake256::new();
+        st.update(&pk33);
+        assert_eq!(sum256_33(&pk33), st.finalize());
+
+        let pre68: [u8; 68] = core::array::from_fn(|i| (i * 29 + 7) as u8);
+        let mut st = Blake256::new();
+        st.update(&pre68);
+        assert_eq!(sum256_68(&pre68), st.finalize());
+    }
+
+    #[test]
+    fn counter_high_word_is_mixed_in() {
+        // Preset compressed_bits above 2^32 so t1 != 0 in compression blocks.
+        // Digests pinned against dcrd crypto/blake256 v1.1.0.
+        const PRESET_BITS: u64 = 0x0123_4567_0000_0000;
+        const WANT: &[(usize, &str)] = &[
+            (
+                100,
+                "85a10ef230333bbbeac87954dcd32fdaaf688df953e5921ffc8ea735894e3903",
+            ),
+            (
+                120,
+                "a28af7595426f09407906dffba0872dbbcdfa3edba307da49830427c67ae62b6",
+            ),
+        ];
+        for &(n, want) in WANT {
+            let mut h = Blake256::new();
+            h.compressed_bits = PRESET_BITS;
+            h.update(&pattern(n));
+            assert_eq!(hex(&h.finalize()), want, "preset counter, len {n}");
+        }
     }
 }

@@ -14,13 +14,18 @@
 //! a send/receive wallet never needs the other modes.
 
 use crate::blake256::{self, Blake256};
-use crate::tx::{update_varint, MsgTx};
+use crate::tx::{put_varint_slice, update_varint, varint_size, MsgTx};
 use crate::Error;
 
 /// The SigHashAll hash-type word.
 pub const SIGHASH_ALL: u32 = 0x1;
 
 const SIGHASH_SERIALIZE_WITNESS: u32 = 3;
+
+/// Stack buffer fast-path ceiling for the witness commitment preimage.
+/// Covers up to ~224 inputs with 25-byte P2PKH scripts in one shot while keeping
+/// stack frames small for bare-metal `no_std` targets.
+const WITNESS_STACK_CAP: usize = 256;
 
 fn feed_zeros(h: &mut Blake256, mut count: usize) {
     const ZEROS: [u8; 64] = [0u8; 64];
@@ -81,20 +86,36 @@ pub fn signature_hash_all_cached(
 
     // ---- witness hash (commits sign_script for idx, empty for the rest) ----
     let n_in = tx.tx_in.len();
-    let mut h = Blake256::new();
     let wver = (tx.version as u32) | (SIGHASH_SERIALIZE_WITNESS << 16);
-    h.update(&wver.to_le_bytes());
-    update_varint(&mut h, n_in as u64);
-    feed_zeros(&mut h, idx);
-    update_varint(&mut h, sign_script.len() as u64);
-    h.update(sign_script);
-    feed_zeros(&mut h, n_in - 1 - idx);
-    let witness_hash = h.finalize();
+    let witness_size = 4usize
+        .saturating_add(varint_size(n_in as u64))
+        .saturating_add(n_in - 1)
+        .saturating_add(varint_size(sign_script.len() as u64))
+        .saturating_add(sign_script.len());
+    let witness_hash = if witness_size <= WITNESS_STACK_CAP {
+        let mut wbuf = [0u8; WITNESS_STACK_CAP];
+        wbuf[0..4].copy_from_slice(&wver.to_le_bytes());
+        let mut off = 4 + put_varint_slice(&mut wbuf[4..], n_in as u64);
+        // `idx` zero bytes for non-signed inputs before `idx` are already 0.
+        off += idx;
+        off += put_varint_slice(&mut wbuf[off..], sign_script.len() as u64);
+        wbuf[off..off + sign_script.len()].copy_from_slice(sign_script);
+        blake256::sum256(&wbuf[..witness_size])
+    } else {
+        let mut h = Blake256::new();
+        h.update(&wver.to_le_bytes());
+        update_varint(&mut h, n_in as u64);
+        feed_zeros(&mut h, idx);
+        update_varint(&mut h, sign_script.len() as u64);
+        h.update(sign_script);
+        feed_zeros(&mut h, n_in - 1 - idx);
+        h.finalize()
+    };
 
     // ---- final hash ----
     let mut buf = [0u8; 4 + 64];
     buf[..4].copy_from_slice(&SIGHASH_ALL.to_le_bytes());
     buf[4..36].copy_from_slice(prefix_hash);
     buf[36..].copy_from_slice(&witness_hash);
-    Ok(blake256::sum256(&buf))
+    Ok(blake256::sum256_68(&buf))
 }

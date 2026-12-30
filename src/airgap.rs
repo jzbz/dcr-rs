@@ -93,7 +93,9 @@ use crate::address::{
 };
 use crate::blake256::sum256;
 use crate::hashing::hash160;
-use crate::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL};
+use crate::hd::{
+    ExtPrivKey, ExtPubKey, PrivBranchDeriver, PubBranchDeriver, BRANCH_EXTERNAL, BRANCH_INTERNAL,
+};
 use crate::message::{sign_message, COMPACT_SIGNATURE_LEN};
 use crate::network::Network;
 use crate::sighash::prefix_hash_all;
@@ -536,15 +538,17 @@ fn branch_slot(branch: u32) -> Result<usize, Error> {
     }
 }
 
-/// Caches the two branch keys below a watch-only account key.
+/// Caches the two pre-keyed branch derivers below a watch-only account key.
 ///
 /// Deriving `branch/index` from the account key for every input and every change
-/// output repeats the `account -> branch` step every time. Holding those two
-/// keys turns the work for N addresses from 2N CKD steps into N+2.
+/// output repeats the `account -> branch` step, HMAC key padding, and an unused
+/// parent-fingerprint `hash160` every time. Holding those two pre-keyed branch
+/// derivers turns the work for N addresses from 2N CKD steps into N+2 and skips
+/// per-child HMAC setup and fingerprint hashing.
 struct BranchPubCache<'a> {
     secp: &'a Secp256k1<All>,
     account: &'a ExtPubKey,
-    branches: [Option<ExtPubKey>; 2],
+    branches: [Option<PubBranchDeriver>; 2],
 }
 
 impl<'a> BranchPubCache<'a> {
@@ -556,15 +560,20 @@ impl<'a> BranchPubCache<'a> {
         }
     }
 
+    fn branch_pubkey(&self, slot: usize) -> Option<&[u8; 33]> {
+        self.branches[slot]
+            .as_ref()
+            .map(PubBranchDeriver::compressed_pubkey)
+    }
+
     fn pubkey_at(&mut self, branch: u32, index: u32) -> Result<[u8; 33], Error> {
         let slot = branch_slot(branch)?;
         if self.branches[slot].is_none() {
-            self.branches[slot] = Some(self.account.derive_child(self.secp, branch)?);
+            let branch_key = self.account.derive_child_no_fp(self.secp, branch)?;
+            self.branches[slot] = Some(PubBranchDeriver::new(&branch_key));
         }
-        let branch_key = self.branches[slot].as_ref().expect("just populated");
-        Ok(branch_key
-            .derive_child(self.secp, index)?
-            .compressed_pubkey())
+        let branch_deriver = self.branches[slot].as_ref().expect("just populated");
+        branch_deriver.derive_pubkey(self.secp, index)
     }
 
     /// The P2PKH script the key at `branch/index` pays to.
@@ -1060,16 +1069,6 @@ impl SignRequest {
         Ok(())
     }
 
-    fn prove_change_outputs(
-        &self,
-        tx_kind: TxKind,
-        secp: &Secp256k1<All>,
-        account: &ExtPubKey,
-    ) -> Result<(), Error> {
-        let mut cache = BranchPubCache::new(secp, account);
-        self.prove_change_outputs_with_cache(tx_kind, &mut cache)
-    }
-
     /// Prove that every input spends a coin this wallet controls: the claimed
     /// `prev_script` must equal the P2PKH script (for `tree == 0`) or
     /// `OP_SSTXCHANGE` / `OP_SSGEN` / `OP_SSRTX` tagged P2PKH script (for
@@ -1308,11 +1307,14 @@ pub fn sign_request(
         ));
     }
     let tx_kind = req.tx_kind()?;
-    let account = master.account_key(secp, req.account)?;
+    let account = master.account_key_no_fp(secp, req.account)?;
     let account_pub = account.neuter(secp);
+    let account_pub_bytes = account_pub.compressed_pubkey();
     req.check_account_fp(&account_pub)?;
-    // Re-prove change ownership here too.
-    req.prove_change_outputs(tx_kind, secp, &account_pub)?;
+    // Re-prove change ownership here too, retaining the branch cache so any
+    // branch already derived for change reuses its compressed pubkey below.
+    let mut pub_cache = BranchPubCache::new(secp, &account_pub);
+    req.prove_change_outputs_with_cache(tx_kind, &mut pub_cache)?;
 
     // Assemble the unsigned tx (sigScripts empty for sighash computation).
     let mut tx = MsgTx {
@@ -1347,7 +1349,7 @@ pub fn sign_request(
     };
 
     let prefix_hash = prefix_hash_all(&tx);
-    let mut branch_keys = [None, None];
+    let mut branch_keys: [Option<PrivBranchDeriver>; 2] = [None, None];
 
     for (idx, meta) in req.inputs.iter().enumerate() {
         let slot = branch_slot(meta.branch)?;
@@ -1358,25 +1360,36 @@ pub fn sign_request(
             return Err(Error::InvalidRequest("unsupported transaction tree"));
         }
         if branch_keys[slot].is_none() {
-            let branch_key = account.derive_child(secp, meta.branch)?;
-            let branch_pub = branch_key.compressed_pubkey(secp);
-            let h = hash160(&branch_pub);
-            let branch_fp = [h[0], h[1], h[2], h[3]];
-            branch_keys[slot] = Some((branch_key, branch_pub, branch_fp));
+            let branch_key = account.derive_child_no_fp_with_cached_pub(
+                secp,
+                meta.branch,
+                &account_pub_bytes,
+            )?;
+            let branch_pub = match pub_cache.branch_pubkey(slot) {
+                Some(pk) => *pk,
+                None => branch_key.compressed_pubkey(secp),
+            };
+            debug_assert_eq!(branch_pub, branch_key.compressed_pubkey(secp));
+            branch_keys[slot] = Some(PrivBranchDeriver::new(branch_key, &branch_pub));
         }
-        let (branch_key, branch_pub, branch_fp) =
-            branch_keys[slot].as_ref().expect("just populated");
-        let key =
-            branch_key.derive_child_with_cached_parent(secp, meta.index, branch_pub, *branch_fp)?;
+        let deriver = branch_keys[slot].as_ref().expect("just populated");
+        let key = deriver.derive_secret(meta.index)?;
         let sig_script = if meta.tree == 0 {
-            sign_p2pkh_input_cached(secp, &tx, idx, &meta.prev_script, &key.secret, &prefix_hash)?
+            sign_p2pkh_input_cached(
+                secp,
+                &tx,
+                idx,
+                &meta.prev_script,
+                key.as_secret(),
+                &prefix_hash,
+            )?
         } else {
             sign_stake_p2pkh_input_cached(
                 secp,
                 &tx,
                 idx,
                 &meta.prev_script,
-                &key.secret,
+                key.as_secret(),
                 &prefix_hash,
             )?
         };
@@ -1527,9 +1540,13 @@ pub fn sign_message_request(
             "request network does not match master key network",
         ));
     }
-    let account = master.account_key(secp, req.account)?;
+    let account = master.account_key_no_fp(secp, req.account)?;
     let account_pub = account.neuter(secp);
+    let account_pub_bytes = account_pub.compressed_pubkey();
     req.check_account_fp(&account_pub)?;
-    let key = account.address_key(secp, req.branch, req.index)?;
+    let branch_key =
+        account.derive_child_no_fp_with_cached_pub(secp, req.branch, &account_pub_bytes)?;
+    let branch_pub = branch_key.compressed_pubkey(secp);
+    let key = branch_key.derive_child_no_fp_with_cached_pub(secp, req.index, &branch_pub)?;
     Ok(sign_message(secp, &key.secret, &req.message))
 }

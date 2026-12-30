@@ -105,4 +105,14 @@ fn a_failed_base58_decode_leaves_nothing_in_freed_memory() {
         dirty, 0,
         "Address::decode freed a valid dprv payload unwiped on UnknownPrefix"
     );
+
+    // Serializing an extended private key must not leave secret bytes in any
+    // temporary heap allocation either (only the returned String is allocated).
+    let key = ExtPrivKey::from_base58(VALID_DPRV).unwrap();
+    let (encoded, dirty) = dirty_frees(|| key.to_base58());
+    assert_eq!(encoded, VALID_DPRV);
+    assert_eq!(
+        dirty, 0,
+        "ExtPrivKey::to_base58 freed a temporary buffer with secret bytes unwiped"
+    );
 }

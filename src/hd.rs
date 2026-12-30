@@ -70,7 +70,6 @@
 //! strip — so an account `dpub` and every address below it agree between the two.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
@@ -290,18 +289,41 @@ impl ExtPrivKey {
         self.derive_child_step(secp, index, false, None, true)
     }
 
-    /// Derive a non-hardened child using a precomputed `(parent_pubkey, parent_fp)`
-    /// pair so batch signers avoid repeating the parent point multiplication and
-    /// `hash160` on every input derived from the same branch key.
+    /// Derive a non-hardened child without computing the parent fingerprint,
+    /// using a precomputed `parent_pubkey` so callers that already neutered or
+    /// cached the parent skip an extra EC point multiplication and `hash160`.
     #[cfg(feature = "airgap")]
-    pub(crate) fn derive_child_with_cached_parent(
+    pub(crate) fn derive_child_no_fp_with_cached_pub(
         &self,
         secp: &Secp256k1<All>,
         index: u32,
         parent_pubkey: &[u8; 33],
-        parent_fp: [u8; 4],
     ) -> Result<Self, Error> {
-        self.derive_child_step(secp, index, false, Some((parent_pubkey, parent_fp)), true)
+        self.derive_child_step(secp, index, false, Some((parent_pubkey, [0u8; 4])), false)
+    }
+
+    /// Derive the account key at `m/44'/coin'/account'` without computing the
+    /// final hop's `parent_fingerprint`, saving one EC point multiplication on
+    /// callers (`sign_request`, `sign_message_request`) that never serialize
+    /// the account key or inspect its parent fingerprint.
+    #[cfg(feature = "airgap")]
+    pub(crate) fn account_key_no_fp(
+        &self,
+        secp: &Secp256k1<All>,
+        account: u32,
+    ) -> Result<Self, Error> {
+        if account >= HARDENED {
+            return Err(Error::HardenedIndex);
+        }
+        let mut key = self.clone();
+        for idx in [
+            44 | HARDENED,
+            self.network.slip44() | HARDENED,
+            account | HARDENED,
+        ] {
+            key = key.derive_child_step(secp, idx, false, None, false)?;
+        }
+        Ok(key)
     }
 
     /// BIP32 CKDpriv, **strict BIP32** — the equivalent of dcrd
@@ -616,12 +638,33 @@ impl ExtPubKey {
     /// BIP32 CKDpub. Hardened indices are impossible from a public key and
     /// return [`Error::HardenedFromPublic`].
     pub fn derive_child(&self, secp: &Secp256k1<All>, index: u32) -> Result<Self, Error> {
+        self.derive_child_step(secp, index, true)
+    }
+
+    /// Derive a non-hardened child without computing `parent_fingerprint`
+    /// (`hash160`), for internal callers that discard the fingerprint.
+    #[cfg(feature = "airgap")]
+    pub(crate) fn derive_child_no_fp(
+        &self,
+        secp: &Secp256k1<All>,
+        index: u32,
+    ) -> Result<Self, Error> {
+        self.derive_child_step(secp, index, false)
+    }
+
+    fn derive_child_step(
+        &self,
+        secp: &Secp256k1<All>,
+        index: u32,
+        need_fingerprint: bool,
+    ) -> Result<Self, Error> {
         if index >= HARDENED {
             return Err(Error::HardenedFromPublic);
         }
         let depth = self.depth.checked_add(1).ok_or(Error::Derivation)?;
+        let parent_pubkey = self.compressed_pubkey();
         let mut mac = HmacSha512::new_from_slice(&self.chain_code).expect("hmac key");
-        mac.update(&self.compressed_pubkey());
+        mac.update(&parent_pubkey);
         mac.update(&index.to_be_bytes());
         let mut i = mac.finalize().into_bytes();
 
@@ -639,12 +682,19 @@ impl ExtPubKey {
             let mut chain_code = [0u8; 32];
             chain_code.copy_from_slice(&i[32..]);
 
+            let parent_fingerprint = if need_fingerprint {
+                let h = crate::hashing::hash160(&parent_pubkey);
+                [h[0], h[1], h[2], h[3]]
+            } else {
+                [0u8; 4]
+            };
+
             Ok(ExtPubKey {
                 network: self.network,
                 public_key,
                 chain_code,
                 depth,
-                parent_fingerprint: self.fingerprint(),
+                parent_fingerprint,
                 child_number: index,
             })
         })();
@@ -655,8 +705,9 @@ impl ExtPubKey {
     /// Derive along `path` (non-hardened indices only).
     pub fn derive_path(&self, secp: &Secp256k1<All>, path: &[u32]) -> Result<Self, Error> {
         let mut key = *self;
-        for &idx in path {
-            key = key.derive_child(secp, idx)?;
+        for (pos, &idx) in path.iter().enumerate() {
+            let need_fp = pos + 1 == path.len();
+            key = key.derive_child_step(secp, idx, need_fp)?;
         }
         Ok(key)
     }
@@ -668,8 +719,9 @@ impl ExtPubKey {
         branch: u32,
         index: u32,
     ) -> Result<[u8; 33], Error> {
-        Ok(self
-            .derive_path(secp, &[branch, index])?
+        let branch_key = self.derive_child_step(secp, branch, false)?;
+        Ok(branch_key
+            .derive_child_step(secp, index, false)?
             .compressed_pubkey())
     }
 
@@ -717,6 +769,125 @@ impl ExtPubKey {
     }
 }
 
+/// Ephemeral derived child secret key wiped on drop via `non_secure_erase`.
+#[cfg(feature = "airgap")]
+pub(crate) struct EphemeralSecret(SecretKey);
+
+#[cfg(feature = "airgap")]
+impl EphemeralSecret {
+    pub(crate) fn as_secret(&self) -> &SecretKey {
+        &self.0
+    }
+}
+
+#[cfg(feature = "airgap")]
+impl Drop for EphemeralSecret {
+    fn drop(&mut self) {
+        self.0.non_secure_erase();
+    }
+}
+
+/// Pre-keyed non-hardened child secret deriver for a private branch key.
+///
+/// Caches the branch `ExtPrivKey` and an `HmacSha512` state already initialized
+/// with `(branch.chain_code, branch_pubkey)` so repeated leaf derivations clone
+/// the pre-keyed HMAC state and absorb only the 4-byte child index without
+/// recomputing HMAC key padding or an unused parent fingerprint.
+#[cfg(feature = "airgap")]
+pub(crate) struct PrivBranchDeriver {
+    branch: ExtPrivKey,
+    hmac_prefix: HmacSha512,
+}
+
+#[cfg(feature = "airgap")]
+impl PrivBranchDeriver {
+    pub(crate) fn new(branch: ExtPrivKey, branch_pubkey: &[u8; 33]) -> Self {
+        let mut hmac_prefix = HmacSha512::new_from_slice(&branch.chain_code).expect("hmac key");
+        hmac_prefix.update(branch_pubkey);
+        PrivBranchDeriver {
+            branch,
+            hmac_prefix,
+        }
+    }
+
+    pub(crate) fn derive_secret(&self, index: u32) -> Result<EphemeralSecret, Error> {
+        if index >= HARDENED {
+            return Err(Error::HardenedIndex);
+        }
+        let _ = self.branch.depth.checked_add(1).ok_or(Error::Derivation)?;
+        let mut mac = self.hmac_prefix.clone();
+        mac.update(&index.to_be_bytes());
+        let mut i = mac.finalize().into_bytes();
+        let secret = (|| {
+            let tweak = child_tweak(<[u8; 32]>::try_from(&i[..32]).unwrap())?;
+            self.branch
+                .secret
+                .add_tweak(&tweak)
+                .map(EphemeralSecret)
+                .map_err(|_| Error::Derivation)
+        })();
+        i.zeroize();
+        secret
+    }
+}
+
+/// Pre-keyed non-hardened child public-key deriver for a public branch key.
+///
+/// Caches the branch curve point, its compressed serialization, and an
+/// `HmacSha512` state already initialized with `(branch.chain_code, pubkey)`
+/// so repeated leaf derivations skip HMAC key setup, parent re-serialization,
+/// and unused parent-fingerprint `hash160` hashing.
+#[cfg(feature = "airgap")]
+pub(crate) struct PubBranchDeriver {
+    public_key: PublicKey,
+    compressed: [u8; 33],
+    depth: u8,
+    hmac_prefix: HmacSha512,
+}
+
+#[cfg(feature = "airgap")]
+impl PubBranchDeriver {
+    pub(crate) fn new(branch: &ExtPubKey) -> Self {
+        let compressed = branch.compressed_pubkey();
+        let mut hmac_prefix = HmacSha512::new_from_slice(&branch.chain_code).expect("hmac key");
+        hmac_prefix.update(&compressed);
+        PubBranchDeriver {
+            public_key: branch.public_key,
+            compressed,
+            depth: branch.depth,
+            hmac_prefix,
+        }
+    }
+
+    pub(crate) fn compressed_pubkey(&self) -> &[u8; 33] {
+        &self.compressed
+    }
+
+    pub(crate) fn derive_pubkey(
+        &self,
+        secp: &Secp256k1<All>,
+        index: u32,
+    ) -> Result<[u8; 33], Error> {
+        if index >= HARDENED {
+            return Err(Error::HardenedFromPublic);
+        }
+        let _ = self.depth.checked_add(1).ok_or(Error::Derivation)?;
+        let mut mac = self.hmac_prefix.clone();
+        mac.update(&index.to_be_bytes());
+        let mut i = mac.finalize().into_bytes();
+        let pubkey = (|| {
+            let tweak = child_tweak(<[u8; 32]>::try_from(&i[..32]).unwrap())?;
+            let public_key = self
+                .public_key
+                .add_exp_tweak(secp, &tweak)
+                .map_err(|_| Error::Derivation)?;
+            Ok(public_key.serialize())
+        })();
+        i.zeroize();
+        pubkey
+    }
+}
+
 enum KeyData<'a> {
     Private(&'a SecretKey),
     Public(&'a PublicKey),
@@ -733,24 +904,24 @@ fn serialize_ext_key(
     key: KeyData<'_>,
 ) -> String {
     let is_private = matches!(key, KeyData::Private(_));
-    let mut data = Vec::with_capacity(82);
-    data.extend_from_slice(&version);
-    data.push(depth);
-    data.extend_from_slice(&parent_fingerprint);
-    data.extend_from_slice(&child_number.to_be_bytes());
-    data.extend_from_slice(chain_code);
+    let mut data = [0u8; 82];
+    data[0..4].copy_from_slice(&version);
+    data[4] = depth;
+    data[5..9].copy_from_slice(&parent_fingerprint);
+    data[9..13].copy_from_slice(&child_number.to_be_bytes());
+    data[13..45].copy_from_slice(chain_code);
     match key {
         KeyData::Private(sk) => {
-            data.push(0x00);
+            data[45] = 0x00;
             let mut raw_key = sk.secret_bytes();
-            data.extend_from_slice(&raw_key);
+            data[46..78].copy_from_slice(&raw_key);
             raw_key.zeroize();
         }
-        KeyData::Public(pk) => data.extend_from_slice(&pk.serialize()),
+        KeyData::Public(pk) => data[45..78].copy_from_slice(&pk.serialize()),
     }
-    let cksum = blake256::sum256d(&data);
-    data.extend_from_slice(&cksum[..4]);
-    let s = bs58::encode(&data).into_string();
+    let cksum = blake256::sum256d(&data[..78]);
+    data[78..82].copy_from_slice(&cksum[..4]);
+    let s = bs58::encode(&data[..]).into_string();
     if is_private {
         // The buffer held the raw secret (and chain code); wipe before drop.
         data.zeroize();
@@ -871,5 +1042,85 @@ mod tests {
         raw.wipe();
         assert_eq!(raw.chain_code, [0u8; 32]);
         assert_eq!(raw.key_data, [0u8; 33]);
+    }
+
+    #[test]
+    fn ext_pub_key_derive_path_and_pubkey_at_match_stepwise() {
+        let secp = Secp256k1::new();
+        let master = ExtPrivKey::master_from_seed(&[0x33u8; 32], Network::Mainnet).unwrap();
+        let acct_pub = master.account_key(&secp, 0).unwrap().neuter(&secp);
+
+        for branch in [BRANCH_EXTERNAL, BRANCH_INTERNAL] {
+            let step1 = acct_pub.derive_child(&secp, branch).unwrap();
+            for index in [0, 1, 7, 42] {
+                let stepwise = step1.derive_child(&secp, index).unwrap();
+                let via_path = acct_pub.derive_path(&secp, &[branch, index]).unwrap();
+                assert_eq!(via_path, stepwise);
+                assert_eq!(
+                    acct_pub.pubkey_at(&secp, branch, index).unwrap(),
+                    stepwise.compressed_pubkey()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "airgap")]
+    #[test]
+    fn cached_branch_derivers_and_account_key_no_fp_match_standard_derivation() {
+        let secp = Secp256k1::new();
+        let master = ExtPrivKey::master_from_seed(&[0x55u8; 32], Network::Testnet).unwrap();
+
+        let acct = master.account_key(&secp, 3).unwrap();
+        let acct_no_fp = master.account_key_no_fp(&secp, 3).unwrap();
+        assert_eq!(acct_no_fp.secret.secret_bytes(), acct.secret.secret_bytes());
+        assert_eq!(acct_no_fp.chain_code, acct.chain_code);
+        assert_eq!(acct_no_fp.depth, acct.depth);
+        assert_eq!(acct_no_fp.child_number, acct.child_number);
+        assert_eq!(
+            acct_no_fp.neuter(&secp).fingerprint(),
+            acct.neuter(&secp).fingerprint()
+        );
+        assert_eq!(
+            master.account_key_no_fp(&secp, HARDENED).err(),
+            Some(Error::HardenedIndex)
+        );
+
+        let acct_pub = acct.neuter(&secp);
+        let acct_pub_bytes = acct_pub.compressed_pubkey();
+        for branch in [BRANCH_EXTERNAL, BRANCH_INTERNAL] {
+            let branch_priv_ref = acct.derive_child(&secp, branch).unwrap();
+            let branch_priv = acct
+                .derive_child_no_fp_with_cached_pub(&secp, branch, &acct_pub_bytes)
+                .unwrap();
+            assert_eq!(
+                branch_priv.secret.secret_bytes(),
+                branch_priv_ref.secret.secret_bytes()
+            );
+            assert_eq!(branch_priv.chain_code, branch_priv_ref.chain_code);
+
+            let branch_pub = acct_pub.derive_child_no_fp(&secp, branch).unwrap();
+            let pub_deriver = PubBranchDeriver::new(&branch_pub);
+            let priv_deriver = PrivBranchDeriver::new(branch_priv, pub_deriver.compressed_pubkey());
+
+            assert_eq!(
+                pub_deriver.derive_pubkey(&secp, HARDENED),
+                Err(Error::HardenedFromPublic)
+            );
+            assert_eq!(
+                priv_deriver.derive_secret(HARDENED).err(),
+                Some(Error::HardenedIndex)
+            );
+
+            for index in [0, 1, 17, 100] {
+                let want_priv = branch_priv_ref.derive_child(&secp, index).unwrap();
+                let want_pub = want_priv.compressed_pubkey(&secp);
+                let got_secret = priv_deriver.derive_secret(index).unwrap();
+                assert_eq!(
+                    got_secret.as_secret().secret_bytes(),
+                    want_priv.secret.secret_bytes()
+                );
+                assert_eq!(pub_deriver.derive_pubkey(&secp, index).unwrap(), want_pub);
+            }
+        }
     }
 }

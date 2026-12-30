@@ -1980,3 +1980,85 @@ fn large_input_validate_and_verify_prev_txs_dedup() {
     let decoded = decode_sign_request(&encoded).unwrap();
     decoded.validate().expect("1,000-input package validates");
 }
+
+/// Exercises both `BRANCH_EXTERNAL` and `BRANCH_INTERNAL` inputs alongside a
+/// `BRANCH_INTERNAL` change output so `sign_request`'s branch-pubkey cache
+/// handoff from change verification into input signing is verified end to end.
+#[test]
+fn sign_request_multi_branch_inputs_with_internal_change_verifies() {
+    let secp = Secp256k1::new();
+    let m = master();
+    let acct = m.account_key(&secp, 0).unwrap();
+    let acct_pub = acct.neuter(&secp);
+
+    let paths = [
+        (BRANCH_EXTERNAL, 0u32),
+        (BRANCH_INTERNAL, 2u32),
+        (BRANCH_EXTERNAL, 5u32),
+        (BRANCH_INTERNAL, 7u32),
+    ];
+    let mut inputs = Vec::new();
+    let mut expected_scripts = Vec::new();
+    let mut expected_pks = Vec::new();
+    for &(branch, index) in &paths {
+        let pk = acct_pub.pubkey_at(&secp, branch, index).unwrap();
+        let script = p2pkh_script(&hash160(&pk)).to_vec();
+        let (prev_hash, prev_prefix) = funding_for(100_000, &script);
+        inputs.push(InputMeta {
+            prev_hash,
+            prev_index: 0,
+            tree: 0,
+            sequence: 0xffff_ffff,
+            value_in: 100_000,
+            branch,
+            index,
+            prev_script: script.clone(),
+            prev_tx_prefix: Some(prev_prefix),
+        });
+        expected_scripts.push(script);
+        expected_pks.push(pk);
+    }
+
+    let chg_pk = acct_pub.pubkey_at(&secp, BRANCH_INTERNAL, 9).unwrap();
+    let chg_script = p2pkh_script(&hash160(&chg_pk)).to_vec();
+    let req = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 0,
+        lock_time: 0,
+        expiry: 0,
+        inputs,
+        outputs: vec![
+            recipient(250_000, foreign_script(0xee)),
+            change_at(140_000, chg_script, BRANCH_INTERNAL, 9),
+        ],
+        account_fp: Some(acct_pub.fingerprint()),
+        network: None,
+    };
+
+    req.check_owned_inputs(&secp, &acct_pub).unwrap();
+    let review = req.review_owned(&secp, &acct_pub).unwrap();
+    assert_eq!(review.inputs.len(), 4);
+    assert_eq!(review.recipients.len(), 1);
+    assert_eq!(review.change.len(), 1);
+    assert_eq!(review.fee, 10_000);
+
+    let signed = sign_request(&secp, &m, &req).unwrap();
+    let tx = MsgTx::parse_full(&signed).unwrap();
+    assert_eq!(tx.tx_in.len(), 4);
+    for (idx, (script, want_pk)) in expected_scripts.iter().zip(&expected_pks).enumerate() {
+        let ss = &tx.tx_in[idx].signature_script;
+        let l1 = ss[0] as usize;
+        assert_eq!(ss[l1], 0x01);
+        let der = &ss[1..l1];
+        let l2 = ss[1 + l1] as usize;
+        let pk_bytes = &ss[2 + l1..2 + l1 + l2];
+        assert_eq!(pk_bytes, want_pk.as_slice());
+
+        let sighash = signature_hash_all(&tx, idx, script).unwrap();
+        let sig = Signature::from_der(der).unwrap();
+        let pk = PublicKey::from_slice(pk_bytes).unwrap();
+        secp.verify_ecdsa(&Message::from_digest(sighash), &sig, &pk)
+            .expect("multi-branch signature must verify");
+    }
+}

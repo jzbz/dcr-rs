@@ -311,4 +311,90 @@ fn streaming_tx_hash_and_sighash_match_one_shot_across_chunk_boundaries() {
             "sighash mismatch at input {idx}"
         );
     }
+
+    // Exercise the 256-byte witness stack threshold (255, 256, 257 bytes) and
+    // >= 253-byte signing scripts (3-byte varint).
+    let long_tx = MsgTx {
+        version: 1,
+        tx_in: (0..260usize)
+            .map(|i| TxIn {
+                previous_outpoint: OutPoint {
+                    hash: [i as u8; 32],
+                    index: i as u32,
+                    tree: 0,
+                },
+                sequence: MAX_TX_IN_SEQUENCE,
+                value_in: 10_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: Vec::new(),
+            })
+            .collect(),
+        tx_out: tx.tx_out.clone(),
+        lock_time: 0,
+        expiry: 0,
+    };
+    let long_prefix = prefix_hash_all(&long_tx);
+    for (test_tx, pfx, n, slen) in [
+        // 4 + 1 (varint 225) + 224 + 1 + 25 = 255
+        (
+            MsgTx {
+                tx_in: long_tx.tx_in[..225].to_vec(),
+                ..long_tx.clone()
+            },
+            None,
+            225usize,
+            25usize,
+        ),
+        // 4 + 1 (varint 226) + 225 + 1 + 25 = 256 (exact stack cap)
+        (
+            MsgTx {
+                tx_in: long_tx.tx_in[..226].to_vec(),
+                ..long_tx.clone()
+            },
+            None,
+            226usize,
+            25usize,
+        ),
+        // 4 + 1 (varint 227) + 226 + 1 + 25 = 257 (streaming fallback)
+        (
+            MsgTx {
+                tx_in: long_tx.tx_in[..227].to_vec(),
+                ..long_tx.clone()
+            },
+            None,
+            227usize,
+            25usize,
+        ),
+        // 260 inputs (> 252, 3-byte varint) + 260-byte script (3-byte varint)
+        (long_tx.clone(), Some(long_prefix), 260usize, 260usize),
+    ] {
+        let pfx = pfx.unwrap_or_else(|| prefix_hash_all(&test_tx));
+        let s = vec![0x51u8; slen];
+        for idx in [0, n / 2, n - 1] {
+            let mut witness = Vec::new();
+            let wver = (test_tx.version as u32) | (3u32 << 16);
+            witness.extend_from_slice(&wver.to_le_bytes());
+            put_varint(&mut witness, n as u64);
+            for i in 0..n {
+                if i == idx {
+                    put_varint(&mut witness, s.len() as u64);
+                    witness.extend_from_slice(&s);
+                } else {
+                    put_varint(&mut witness, 0);
+                }
+            }
+            let witness_hash = blake256::sum256(&witness);
+            let mut final_buf = [0u8; 68];
+            final_buf[..4].copy_from_slice(&SIGHASH_ALL.to_le_bytes());
+            final_buf[4..36].copy_from_slice(&pfx);
+            final_buf[36..].copy_from_slice(&witness_hash);
+            let want = blake256::sum256(&final_buf);
+            assert_eq!(
+                signature_hash_all_cached(&test_tx, idx, &s, &pfx).unwrap(),
+                want,
+                "n={n} slen={slen} idx={idx}"
+            );
+        }
+    }
 }

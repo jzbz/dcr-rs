@@ -19,7 +19,11 @@ use crate::Error;
 
 /// `ripemd160(blake256(buf))` → 20 bytes.
 pub fn hash160(buf: &[u8]) -> [u8; 20] {
-    let b = blake256::sum256(buf);
+    let b = if let Ok(pk) = <&[u8; 33]>::try_from(buf) {
+        blake256::sum256_33(pk)
+    } else {
+        blake256::sum256(buf)
+    };
     let mut h = Ripemd160::new();
     h.update(b);
     let out = h.finalize();
@@ -31,6 +35,16 @@ pub fn hash160(buf: &[u8]) -> [u8; 20] {
 /// base58check-encode `[version_prefix || payload]` with a 4-byte
 /// double-BLAKE256 checksum. `prefix` is the 2-byte Decred net/address ID.
 pub fn check_encode(payload: &[u8], prefix: [u8; 2]) -> String {
+    const STACK_MAX_PAYLOAD: usize = 58; // 2 + 58 + 4 = 64 B
+    if payload.len() <= STACK_MAX_PAYLOAD {
+        let mut buf = [0u8; 2 + STACK_MAX_PAYLOAD + 4];
+        let body_len = 2 + payload.len();
+        buf[..2].copy_from_slice(&prefix);
+        buf[2..body_len].copy_from_slice(payload);
+        let cksum = blake256::sum256d(&buf[..body_len]);
+        buf[body_len..body_len + 4].copy_from_slice(&cksum[..4]);
+        return bs58::encode(&buf[..body_len + 4]).into_string();
+    }
     let mut buf = Vec::with_capacity(2 + payload.len() + 4);
     buf.extend_from_slice(&prefix);
     buf.extend_from_slice(payload);
@@ -165,5 +179,16 @@ mod tests {
         let oversized = "1".repeat(MAX_BASE58_LEN + 1);
         assert_eq!(decode_base58(&oversized, &mut buf), Err(Error::Parse));
         assert_eq!(buf, [0u8; MAX_BASE58_LEN]);
+    }
+
+    #[test]
+    fn check_encode_stack_and_heap_paths_roundtrip() {
+        for len in [0usize, 1, 20, 33, 57, 58, 59, 76] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 13 + 7) as u8).collect();
+            let encoded = check_encode(&payload, [0x07, 0x3f]);
+            let (prefix, decoded) = check_decode(&encoded).unwrap();
+            assert_eq!(prefix, [0x07, 0x3f], "len={len}");
+            assert_eq!(decoded, payload, "len={len}");
+        }
     }
 }
