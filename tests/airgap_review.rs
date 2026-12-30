@@ -491,28 +491,39 @@ fn check_owned_inputs_accepts_our_own_and_rejects_tampering() {
         Err(Error::ScriptMismatch)
     );
 
-    // Stake-tree input, unknown branch, outputs exceeding inputs: all
-    // structurally invalid.
+    // Untagged script on tree == 1, unsupported tree >= 2, unknown branch, and
+    // outputs exceeding inputs: all structurally invalid.
     let mut bad = basic_request(script0.clone(), outputs.clone());
     bad.inputs[0].tree = 1;
-    assert!(matches!(
+    assert_eq!(
         bad.check_owned_inputs(&secp, &account),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest(
+            "stake-tree input must spend an OP_SSTXCHANGE, OP_SSGEN, or OP_SSRTX P2PKH output"
+        ))
+    );
+
+    let mut bad = basic_request(script0.clone(), outputs.clone());
+    bad.inputs[0].tree = 2;
+    assert_eq!(
+        bad.check_owned_inputs(&secp, &account),
+        Err(Error::InvalidRequest("unsupported transaction tree"))
+    );
 
     let mut bad = basic_request(script0.clone(), outputs.clone());
     bad.inputs[0].branch = 2;
-    assert!(matches!(
+    assert_eq!(
         bad.check_owned_inputs(&secp, &account),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest("unknown derivation branch"))
+    );
 
     let mut bad = basic_request(script0, outputs);
     bad.outputs[0].value = 200_000; // exceeds the 100_000 input
-    assert!(matches!(
+    assert_eq!(
         bad.check_owned_inputs(&secp, &account),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest(
+            "outputs exceed inputs (negative fee)"
+        ))
+    );
 }
 
 #[test]
@@ -670,27 +681,37 @@ fn sign_request_refuses_out_of_schema_paths() {
     }];
 
     // Even without check_owned_inputs, the signer itself must refuse
-    // non-wallet branches, hardened indices, and stake-tree inputs.
+    // non-wallet branches, hardened indices, untagged tree == 1 scripts, and
+    // unsupported trees >= 2.
     let mut req = basic_request(foreign_script(0x11), outputs.clone());
     req.inputs[0].branch = 2;
-    assert!(matches!(
+    assert_eq!(
         sign_request(&secp, &m, &req),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest("unknown derivation branch"))
+    );
 
     let mut req = basic_request(foreign_script(0x11), outputs.clone());
     req.inputs[0].index = 0x8000_0000;
-    assert!(matches!(
+    assert_eq!(
         sign_request(&secp, &m, &req),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest("hardened address index"))
+    );
+
+    let mut req = basic_request(foreign_script(0x11), outputs.clone());
+    req.inputs[0].tree = 1;
+    assert_eq!(
+        sign_request(&secp, &m, &req),
+        Err(Error::InvalidRequest(
+            "stake-tree input must spend an OP_SSTXCHANGE, OP_SSGEN, or OP_SSRTX P2PKH output"
+        ))
+    );
 
     let mut req = basic_request(foreign_script(0x11), outputs);
-    req.inputs[0].tree = 1;
-    assert!(matches!(
+    req.inputs[0].tree = 2;
+    assert_eq!(
         sign_request(&secp, &m, &req),
-        Err(Error::InvalidRequest(_))
-    ));
+        Err(Error::InvalidRequest("unsupported transaction tree"))
+    );
 }
 
 /// Wire fixtures lifted from the deployed KeyOS/Pulse interop: a 7-element
@@ -786,15 +807,66 @@ mod fp_compat {
         }
 
         // What the check must NOT break: an unknown element INSIDE the array
-        // still decodes, which is the forward compatibility `account_fp` relies
-        // on. Splice the 8-element header to 9 and append the extra element.
-        let mut longer = encode_sign_request(&with_fp(Some([1, 2, 3, 4]))).unwrap();
-        assert_eq!(longer[0], 0x88);
-        longer[0] = 0x89;
-        longer.push(0xf6);
+        // past the last known field (slot 8 = `network`) still decodes cleanly
+        // when shallow and within the skip budget. Splice the 9-element array
+        // (slots 0..=8) to 10 elements (`0x8a`) and append a small map `{1: 2}`
+        // at unknown slot 9.
+        let mut with_net = with_fp(Some([1, 2, 3, 4]));
+        with_net.network = Some(0);
+        let mut longer = encode_sign_request(&with_net).unwrap();
+        assert_eq!(longer[0], 0x89);
+        longer[0] = 0x8a;
+        longer.extend_from_slice(&[0xa1, 0x01, 0x02]); // {1: 2}
+        let decoded = decode_sign_request(&longer).unwrap();
+        assert_eq!(decoded.account_fp, Some([1, 2, 3, 4]));
+        assert_eq!(decoded.network, Some(0));
+    }
+
+    /// Deeply nested or wide unknown CBOR values inside an ignored trailing
+    /// slot must be refused in O(1) stack rather than amplifying heap usage.
+    #[test]
+    fn refuses_deep_or_oversized_unknown_cbor_skip() {
+        let mut with_net = with_fp(Some([1, 2, 3, 4]));
+        with_net.network = Some(0);
+        let base = encode_sign_request(&with_net).unwrap();
+        assert_eq!(base[0], 0x89);
+
+        // 16 nested indefinite arrays in unknown slot 9 -> exceeds MAX_SKIP_DEPTH.
+        let mut deep = base.clone();
+        deep[0] = 0x8a;
+        deep.extend_from_slice(&[0x9f; 16]);
+        deep.extend_from_slice(&[0xff; 16]);
+        assert_eq!(decode_sign_request(&deep).unwrap_err(), Error::Parse);
+
+        // 100 scalar elements inside an unknown array in slot 9 -> exceeds MAX_SKIP_ITEMS.
+        let mut wide = base.clone();
+        wide[0] = 0x8a;
+        wide.extend_from_slice(&[0x98, 100]); // array(100)
+        wide.extend_from_slice(&[0x01; 100]);
+        assert_eq!(decode_sign_request(&wide).unwrap_err(), Error::Parse);
+
+        // Unmatched/odd indefinite map `{1: <break>}` -> refused.
+        let mut odd_map = base;
+        odd_map[0] = 0x8a;
+        odd_map.extend_from_slice(&[0xbf, 0x01, 0xff]);
+        assert_eq!(decode_sign_request(&odd_map).unwrap_err(), Error::Parse);
+    }
+
+    /// Real incompatible-schema packages (v1/v2 using integer arrays for bytes,
+    /// or a future v4 layout) must report `Error::UnsupportedVersion`, not an
+    /// opaque `Error::Parse` from trying to decode their body with v3 rules.
+    #[test]
+    fn incompatible_version_schema_reports_unsupported_version() {
+        // `[1, "v1-integer-array-body"]` and `[4, {0: "v4-table"}]`
+        let v1_incompatible = [0x82, 0x01, 0x62, b'v', b'1'];
         assert_eq!(
-            decode_sign_request(&longer).unwrap().account_fp,
-            Some([1, 2, 3, 4])
+            decode_sign_request(&v1_incompatible).unwrap_err(),
+            Error::UnsupportedVersion
+        );
+        let v4_incompatible = [0x82, 0x04, 0xa1, 0x00, 0x62, b'v', b'4'];
+        assert_eq!(
+            decode_sign_request(&v4_incompatible).unwrap_err(),
+            Error::UnsupportedVersion
         );
     }
 }
@@ -1659,6 +1731,79 @@ fn validate_refuses_each_structural_rule_by_name() {
     req.outputs[0].branch = Some(BRANCH_INTERNAL);
     req.outputs[0].index = Some(dcr_rs::hd::HARDENED);
     refused(req, "hardened output address index");
+
+    // Non-P2PKH prev_script on tree == 0 (including a 26-byte stake script).
+    let mut req = valid();
+    req.inputs[0].prev_script = vec![0x6a, 0x02, 0xde, 0xad];
+    refused(req, "regular-tree input must spend a P2PKH output");
+    let mut req = valid();
+    req.inputs[0].prev_script =
+        dcr_rs::address::stake_p2pkh_script(dcr_rs::address::StakeTag::SstxChange, &[0x11; 20])
+            .to_vec();
+    refused(req, "regular-tree input must spend a P2PKH output");
+
+    // Oversized output pk_script exceeds MAX_SCRIPT_BYTES.
+    let mut req = valid();
+    req.outputs[0].pk_script = vec![0x00; dcr_rs::airgap::MAX_SCRIPT_BYTES + 1];
+    refused(req, "output script exceeds size limit");
+
+    // Duplicate (prev_hash, prev_index) across tree == 0 and tree == 1 must be
+    // refused by validate() directly (both small quadratic and >16 sorted paths).
+    let stake_script =
+        dcr_rs::address::stake_p2pkh_script(dcr_rs::address::StakeTag::SstxChange, &[0x11; 20])
+            .to_vec();
+    let (stake_hash, stake_prefix) = funding_for(100_000, &stake_script);
+    let mut cross_tree = valid();
+    cross_tree.inputs.push(InputMeta {
+        prev_hash: cross_tree.inputs[0].prev_hash,
+        prev_index: cross_tree.inputs[0].prev_index,
+        tree: 1,
+        sequence: 0xffff_ffff,
+        value_in: 100_000,
+        branch: BRANCH_EXTERNAL,
+        index: 0,
+        prev_script: stake_script.clone(),
+        prev_tx_prefix: Some(stake_prefix),
+    });
+    cross_tree.outputs[0].value = 199_000;
+    refused(cross_tree, "same coin listed twice");
+
+    // Sorted path (> SORT_DEDUP_THRESHOLD = 16 inputs) with cross-tree dup.
+    let mut big_dup = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 0,
+        lock_time: 0,
+        expiry: 0,
+        inputs: (0u32..18)
+            .map(|i| {
+                let s = foreign_script(0x11);
+                let (h, p) = funding_for(10_000 + i as i64, &s);
+                InputMeta {
+                    prev_hash: h,
+                    prev_index: 0,
+                    tree: 0,
+                    sequence: 0xffff_ffff,
+                    value_in: 10_000 + i as i64,
+                    branch: BRANCH_EXTERNAL,
+                    index: i,
+                    prev_script: s,
+                    prev_tx_prefix: Some(p),
+                }
+            })
+            .collect(),
+        outputs: vec![recipient(180_000, foreign_script(0xcc))],
+        account_fp: None,
+        network: None,
+    };
+    big_dup.inputs[17].prev_hash = big_dup.inputs[0].prev_hash;
+    big_dup.inputs[17].prev_index = big_dup.inputs[0].prev_index;
+    big_dup.inputs[17].tree = 1;
+    big_dup.inputs[17].prev_script = stake_script;
+    big_dup.inputs[17].prev_tx_prefix =
+        Some(funding_for(big_dup.inputs[17].value_in, &big_dup.inputs[17].prev_script).1);
+    let _ = stake_hash;
+    refused(big_dup, "same coin listed twice");
 }
 
 /// The fee ceiling, on both of its edges.
@@ -2060,5 +2205,116 @@ fn sign_request_multi_branch_inputs_with_internal_change_verifies() {
         let pk = PublicKey::from_slice(pk_bytes).unwrap();
         secp.verify_ecdsa(&Message::from_digest(sighash), &sig, &pk)
             .expect("multi-branch signature must verify");
+    }
+}
+
+/// End-to-end streaming signing above `WITNESS_STACK_CAP` (260 inputs reusing
+/// a small set of wallet addresses) exercises `WitnessSighashCursor`'s
+/// incremental zero-prefix path, `BranchPubCache`'s leaf memoization, and
+/// single-buffer `sign_request` serialization.
+#[test]
+fn sign_request_large_consolidation_above_witness_stack_cap_verifies() {
+    const N_IN: usize = 260;
+    let secp = Secp256k1::new();
+    let m = master();
+    let acct = m.account_key(&secp, 0).unwrap();
+    let acct_pub = acct.neuter(&secp);
+
+    // 4 distinct addresses reused across 260 inputs to exercise leaf caching too.
+    let mut addrs = Vec::new();
+    for i in 0u32..4 {
+        let pk = acct_pub.pubkey_at(&secp, BRANCH_EXTERNAL, i).unwrap();
+        let script = p2pkh_script(&hash160(&pk)).to_vec();
+        addrs.push((i, pk, script));
+    }
+
+    // One funding tx with 260 outputs so `verify_prev_txs` also exercises
+    // `extract_prefix_output_verified` early termination.
+    let funding_tx = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_outpoint: OutPoint {
+                hash: [0x22; 32],
+                index: 0,
+                tree: 0,
+            },
+            sequence: 0xffff_ffff,
+            value_in: (N_IN as i64) * 100_000,
+            block_height: 0,
+            block_index: 0xffff_ffff,
+            signature_script: vec![0x00],
+        }],
+        tx_out: (0..N_IN)
+            .map(|idx| TxOut {
+                value: 100_000,
+                version: 0,
+                pk_script: addrs[idx % 4].2.clone(),
+            })
+            .collect(),
+        lock_time: 0,
+        expiry: 0,
+    };
+    let prev_hash = funding_tx.tx_hash();
+    let prev_prefix = funding_tx.serialize_prefix();
+
+    let inputs: Vec<InputMeta> = (0..N_IN)
+        .map(|idx| {
+            let (addr_idx, _, ref script) = addrs[idx % 4];
+            InputMeta {
+                prev_hash,
+                prev_index: idx as u32,
+                tree: 0,
+                sequence: 0xffff_ffff,
+                value_in: 100_000,
+                branch: BRANCH_EXTERNAL,
+                index: addr_idx,
+                prev_script: script.clone(),
+                prev_tx_prefix: Some(prev_prefix.clone()),
+            }
+        })
+        .collect();
+
+    let chg_pk = acct_pub.pubkey_at(&secp, BRANCH_INTERNAL, 0).unwrap();
+    let chg_script = p2pkh_script(&hash160(&chg_pk)).to_vec();
+    let total_in = (N_IN as i64) * 100_000;
+    let req = SignRequest {
+        format_version: FORMAT_VERSION,
+        tx_version: 1,
+        account: 0,
+        lock_time: 0,
+        expiry: 0,
+        inputs,
+        outputs: vec![
+            recipient(total_in - 500_000, foreign_script(0xee)),
+            change_at(450_000, chg_script, BRANCH_INTERNAL, 0),
+        ],
+        account_fp: Some(acct_pub.fingerprint()),
+        network: None,
+    };
+
+    let review = req.review_owned(&secp, &acct_pub).unwrap();
+    assert_eq!(review.inputs.len(), N_IN);
+    assert_eq!(review.fee, 50_000);
+
+    let signed = sign_request(&secp, &m, &req).unwrap();
+    let tx = MsgTx::parse_full(&signed).unwrap();
+    assert_eq!(tx.tx_in.len(), N_IN);
+    let prefix_hash = dcr_rs::sighash::prefix_hash_all(&tx);
+    for idx in [0, 1, 63, 64, 224, 225, 226, N_IN - 1] {
+        let (_, ref want_pk, ref script) = addrs[idx % 4];
+        let ss = &tx.tx_in[idx].signature_script;
+        let l1 = ss[0] as usize;
+        assert_eq!(ss[l1], 0x01);
+        let der = &ss[1..l1];
+        let l2 = ss[1 + l1] as usize;
+        let pk_bytes = &ss[2 + l1..2 + l1 + l2];
+        assert_eq!(pk_bytes, want_pk.as_slice());
+
+        let sighash =
+            dcr_rs::sighash::signature_hash_all_cached(&tx, idx, script, &prefix_hash).unwrap();
+        let sig = Signature::from_der(der).unwrap();
+        let pk = PublicKey::from_slice(pk_bytes).unwrap();
+        secp.verify_ecdsa(&Message::from_digest(sighash), &sig, &pk)
+            .expect("streaming large-consolidation signature must verify");
     }
 }

@@ -7,14 +7,20 @@
 //! Sources (paths are within the dcrd repo):
 //!   - hdkeychain/extendedkey_test.go   (BIP32 dprv/dpub chains, public CKD)
 //!   - txscript/stdaddr/address_test.go (P2PKH/P2SH addresses + payScripts)
+//!   - txscript/stdaddr + blockchain/stake (SStx voting/change/commitment scripts)
+//!   - internal/rpcserver + dcrec/secp256k1/ecdsa (Decred message signing)
 //!   - crypto/blake256                  (BLAKE-256 KATs)
 //!
 //! `cargo test --all-features` runs these on the host before anything ships.
 
-use dcr_rs::address::{p2pkh_script, p2sh_script, Address, AddressKind};
+use dcr_rs::address::{
+    build_sstx_commitment_script, p2pkh_script, p2sh_script, parse_sstx_commitment,
+    parse_stake_script, stake_p2pkh_script, stake_p2sh_script, Address, AddressKind, StakeTag,
+};
 use dcr_rs::blake256;
-use dcr_rs::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, HARDENED};
-use dcr_rs::secp256k1::Secp256k1;
+use dcr_rs::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL, HARDENED};
+use dcr_rs::message::{message_hash, recover_message_pubkey, sign_message, verify_message};
+use dcr_rs::secp256k1::{Secp256k1, SecretKey};
 use dcr_rs::{Error, Network};
 
 // ---------------------------------------------------------------------------
@@ -930,4 +936,173 @@ fn base58_round_trip_restores_the_padded_form() {
         direct,
         "strict derivation from a stripped parent still sees the stripped parent"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Decred message signing — known-answer vectors generated from dcrd's
+// `wire.WriteVarString` + `chainhash.HashB` + `dcrec/secp256k1/v4/ecdsa.SignCompact`
+// (`v4.4.1`, matching `internal/rpcserver/rpcserver.go` `handleVerifyMessage`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dcrd_message_signing_golden_vectors() {
+    let secp = Secp256k1::new();
+    let priv_bytes =
+        hex::decode("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff").unwrap();
+    let sk = SecretKey::from_slice(&priv_bytes).unwrap();
+    let want_pub =
+        hex::decode("02f3487993f80fa3e0b31ea74eaa98e2f2333ef868d3f4fa57bb571bb3bd86142b").unwrap();
+    let addr =
+        Address::decode_for("DscdYrG98m7RJxSN1xsd6XEiUjHnKkyKCSz", Network::Mainnet).unwrap();
+
+    let long300 = vec![b'A'; 300];
+    let cases: &[(&str, &[u8], &str, &str)] = &[
+        (
+            "empty",
+            b"",
+            "edec5d11d20ee5ea952da86dba18b453f520d778d40b1004908ed93ea22f93ce",
+            "1f148e379a5703e1bee732d71dec2838611bebde1114488f020218238b89f57aab08bef9b908eab71782bbec9056799ee8ce065a798b777a1269516f2602997476",
+        ),
+        (
+            "short",
+            b"Hello Decred",
+            "1bde151c5a88c084be9631b17c2b328d2c60d13d1fd1ff99ab801e0e506a6057",
+            "1f6f9527d132268f22039f1bdaff7190699fe70066a2e7eecd4c01307ed05527d9120934c25e5fde7a814d91cc90c0748a0b36ce319361a9cc327d9634eb0950fc",
+        ),
+        (
+            "long300",
+            &long300,
+            "f2ccf0669b0ca277d3f8a9ec5767c086118c22d35e487c02270109360dd5c822",
+            "204c8933f8b19c133a05ef95a5a2ba23f66a0bd01960271aba6ca2ec0347c472a907cb85a0611a412b4b8f4f8dd96c6db76f3524356ae2613da0d8adf6f6b6528b",
+        ),
+    ];
+
+    for &(name, msg, want_digest, want_sig_hex) in cases {
+        assert_eq!(hex::encode(message_hash(msg)), want_digest, "digest {name}");
+
+        let dcrd_sig: [u8; 65] = hex::decode(want_sig_hex).unwrap().try_into().unwrap();
+        let rec_pub = recover_message_pubkey(&secp, msg, &dcrd_sig).unwrap();
+        assert_eq!(
+            rec_pub.serialize().as_slice(),
+            want_pub.as_slice(),
+            "recover {name}"
+        );
+        assert!(
+            verify_message(&secp, &addr, msg, &dcrd_sig).unwrap(),
+            "verify dcrd sig {name}"
+        );
+
+        // RFC6979 SHA-256 nonces match dcrd byte-for-byte.
+        let our_sig = sign_message(&secp, &sk, msg);
+        assert_eq!(hex::encode(our_sig), want_sig_hex, "sign_message {name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SStx scripts and reward commitments — generated from dcrd
+// `txscript/v4/stdaddr` (`VotingRightsScript`, `StakeChangeScript`,
+// `RewardCommitmentScript`) and cross-checked with `blockchain/stake/v5`
+// (`AddrFromSStxPkScrCommitment`, `AmountFromSStxPkScrCommitment`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dcrd_sstx_scripts_and_commitments_golden_vectors() {
+    let p2pkh_hash: [u8; 20] = hex::decode("2789d58cfa0957d206f025c2af056fc8a77cebb0")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let p2sh_hash: [u8; 20] = hex::decode("948c765a6914d43f2a7ac177da2c2f6b52de3d7c")
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // P2PKH: voteFeeLimit = 1<<24 -> 0x58, revokeFeeLimit = 1<<23 -> 0x57 => 0x5758 LE.
+    let want_p2pkh_vote = "ba76a9142789d58cfa0957d206f025c2af056fc8a77cebb088ac";
+    let want_p2pkh_chg = "bd76a9142789d58cfa0957d206f025c2af056fc8a77cebb088ac";
+    let want_p2pkh_commit = "6a1e2789d58cfa0957d206f025c2af056fc8a77cebb000bca065010000005857";
+    assert_eq!(
+        hex::encode(stake_p2pkh_script(StakeTag::Sstx, &p2pkh_hash)),
+        want_p2pkh_vote
+    );
+    assert_eq!(
+        hex::encode(stake_p2pkh_script(StakeTag::SstxChange, &p2pkh_hash)),
+        want_p2pkh_chg
+    );
+    let c1 = build_sstx_commitment_script(AddressKind::P2pkh, &p2pkh_hash, 6_000_000_000, 0x5758)
+        .unwrap();
+    assert_eq!(hex::encode(c1), want_p2pkh_commit);
+    let p1 = parse_sstx_commitment(&hex::decode(want_p2pkh_commit).unwrap()).unwrap();
+    assert_eq!(p1.kind, AddressKind::P2pkh);
+    assert_eq!(p1.amount, 6_000_000_000);
+    assert_eq!(p1.fee_limits, 0x5758);
+    assert_eq!(
+        p1.address(Network::Mainnet).encode(),
+        "DsUZxxoHJSty8DCfwfartwTYbuhmVct7tJu"
+    );
+
+    // P2SH: voteFeeLimit = 1<<25 -> 0x59, revokeFeeLimit = 1<<22 -> 0x56 => 0x5659 LE.
+    let want_p2sh_vote = "baa914948c765a6914d43f2a7ac177da2c2f6b52de3d7c87";
+    let want_p2sh_chg = "bda914948c765a6914d43f2a7ac177da2c2f6b52de3d7c87";
+    let want_p2sh_commit = "6a1e948c765a6914d43f2a7ac177da2c2f6b52de3d7c80da51fd000000805956";
+    assert_eq!(
+        hex::encode(stake_p2sh_script(StakeTag::Sstx, &p2sh_hash)),
+        want_p2sh_vote
+    );
+    assert_eq!(
+        hex::encode(stake_p2sh_script(StakeTag::SstxChange, &p2sh_hash)),
+        want_p2sh_chg
+    );
+    assert_eq!(
+        parse_stake_script(&hex::decode(want_p2sh_vote).unwrap()),
+        Some((StakeTag::Sstx, AddressKind::P2sh, p2sh_hash))
+    );
+    let c2 =
+        build_sstx_commitment_script(AddressKind::P2sh, &p2sh_hash, 4_250_000_000, 0x5659).unwrap();
+    assert_eq!(hex::encode(c2), want_p2sh_commit);
+    let p2 = parse_sstx_commitment(&hex::decode(want_p2sh_commit).unwrap()).unwrap();
+    assert_eq!(p2.kind, AddressKind::P2sh);
+    assert_eq!(p2.amount, 4_250_000_000);
+    assert_eq!(p2.fee_limits, 0x5659);
+    assert_eq!(
+        p2.address(Network::Mainnet).encode(),
+        "Dcm13LJ9q8kgYWMQDoMQshDBWRVKmtFQkZa"
+    );
+}
+
+#[test]
+fn public_branch_derivers_match_standard_derivation() {
+    let secp = Secp256k1::new();
+    let seed = hex::decode(BIP32_VEC1_SEED).unwrap();
+    let master = ExtPrivKey::master_from_seed(&seed, Network::Mainnet).unwrap();
+    let acct = master.account_key(&secp, 0).unwrap();
+    let acct_pub = acct.neuter(&secp);
+
+    assert_eq!(
+        acct.branch_deriver(&secp, HARDENED).err(),
+        Some(Error::HardenedIndex)
+    );
+    assert_eq!(
+        acct_pub.branch_deriver(&secp, HARDENED).err(),
+        Some(Error::HardenedFromPublic)
+    );
+
+    for branch in [BRANCH_EXTERNAL, BRANCH_INTERNAL] {
+        let priv_d = acct.branch_deriver(&secp, branch).unwrap();
+        let pub_d = acct_pub.branch_deriver(&secp, branch).unwrap();
+        assert_eq!(priv_d.network(), Network::Mainnet);
+        assert_eq!(pub_d.network(), Network::Mainnet);
+        for idx in [0u32, 1, 19, 250] {
+            let want = acct.address_key(&secp, branch, idx).unwrap();
+            let sec = priv_d.derive_secret(idx).unwrap();
+            assert_eq!(sec.as_secret().secret_bytes(), want.secret.secret_bytes());
+            assert_eq!(
+                pub_d.derive_pubkey(&secp, idx).unwrap(),
+                want.compressed_pubkey(&secp)
+            );
+            assert_eq!(
+                pub_d.derive_address(&secp, idx).unwrap().encode(),
+                want.p2pkh_address(&secp)
+            );
+        }
+    }
 }
