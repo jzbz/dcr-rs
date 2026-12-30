@@ -143,15 +143,15 @@ impl std::error::Error for Error {}
 pub use address::Address;
 #[cfg(feature = "airgap")]
 pub use airgap::{
+    FORMAT_VERSION, InputMeta, MESSAGE_FORMAT_VERSION, MessageReviewSummary, MessageSignRequest,
+    OutputMeta, ReviewSummary, SignRequest, TicketCommitmentSummary, TicketPurchaseSummary, TxKind,
     decode_message_sign_request, decode_sign_request, encode_message_sign_request,
-    encode_sign_request, sign_message_request, sign_request, InputMeta, MessageReviewSummary,
-    MessageSignRequest, OutputMeta, ReviewSummary, SignRequest, TicketCommitmentSummary,
-    TicketPurchaseSummary, TxKind, FORMAT_VERSION, MESSAGE_FORMAT_VERSION,
+    encode_sign_request, sign_message_request, sign_request,
 };
-pub use amount::{format_amount, ATOMS_PER_DCR};
+pub use amount::{ATOMS_PER_DCR, format_amount};
 pub use hd::{
-    EphemeralSecret, ExtPrivKey, ExtPubKey, PrivBranchDeriver, PubBranchDeriver, BRANCH_EXTERNAL,
-    BRANCH_INTERNAL, HARDENED,
+    BRANCH_EXTERNAL, BRANCH_INTERNAL, EphemeralSecret, ExtPrivKey, ExtPubKey, HARDENED,
+    PrivBranchDeriver, PubBranchDeriver,
 };
 pub use network::Network;
 pub use tx::{MsgTx, OutPoint, TxIn, TxOut};

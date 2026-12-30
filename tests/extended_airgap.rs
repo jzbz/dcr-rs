@@ -5,20 +5,20 @@
 #![cfg(all(feature = "airgap", feature = "mnemonic"))]
 
 use dcr_rs::address::{
-    build_sstx_commitment_script, p2pkh_script, stake_p2pkh_script, stake_p2sh_script, Address,
-    AddressKind, StakeTag,
+    Address, AddressKind, StakeTag, build_sstx_commitment_script, p2pkh_script, stake_p2pkh_script,
+    stake_p2sh_script,
 };
 use dcr_rs::airgap::{
-    decode_message_sign_request, decode_sign_request, encode_message_sign_request,
-    encode_sign_request, sign_message_request, sign_request, InputMeta, MessageSignRequest,
-    OutputMeta, SignRequest, TxKind, FORMAT_VERSION, MAX_MESSAGE_BYTES, MESSAGE_FORMAT_VERSION,
+    FORMAT_VERSION, InputMeta, MAX_MESSAGE_BYTES, MESSAGE_FORMAT_VERSION, MessageSignRequest,
+    OutputMeta, SignRequest, TxKind, decode_message_sign_request, decode_sign_request,
+    encode_message_sign_request, encode_sign_request, sign_message_request, sign_request,
 };
 use dcr_rs::hashing::hash160;
-use dcr_rs::hd::{ExtPrivKey, BRANCH_EXTERNAL, BRANCH_INTERNAL};
+use dcr_rs::hd::{BRANCH_EXTERNAL, BRANCH_INTERNAL, ExtPrivKey};
 use dcr_rs::message::verify_message;
-use dcr_rs::secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1};
+use dcr_rs::secp256k1::{Message, PublicKey, Secp256k1, ecdsa::Signature};
 use dcr_rs::sighash::signature_hash_all;
-use dcr_rs::tx::{MsgTx, OutPoint, TxIn, TxOut, MAX_TX_IN_SEQUENCE};
+use dcr_rs::tx::{MAX_TX_IN_SEQUENCE, MsgTx, OutPoint, TxIn, TxOut};
 use dcr_rs::{Error, Network};
 
 const ENTROPY_HEX: &str = "348360ae0a69b1883b0dfc060136108dfcabe9f4bf8af3e866b742fb53f1caa5";

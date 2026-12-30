@@ -88,10 +88,10 @@ compile_error!("enable either `digest-011` (default) or `digest-010`");
 
 use zeroize::Zeroize;
 
+use crate::Error;
 use crate::address::Address;
 use crate::blake256;
 use crate::network::Network;
-use crate::Error;
 
 type HmacSha512 = Hmac<Sha512>;
 

@@ -14,11 +14,11 @@
 //! `cargo test --all-features` runs these on the host before anything ships.
 
 use dcr_rs::address::{
-    build_sstx_commitment_script, p2pkh_script, p2sh_script, parse_sstx_commitment,
-    parse_stake_script, stake_p2pkh_script, stake_p2sh_script, Address, AddressKind, StakeTag,
+    Address, AddressKind, StakeTag, build_sstx_commitment_script, p2pkh_script, p2sh_script,
+    parse_sstx_commitment, parse_stake_script, stake_p2pkh_script, stake_p2sh_script,
 };
 use dcr_rs::blake256;
-use dcr_rs::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL, HARDENED};
+use dcr_rs::hd::{BRANCH_EXTERNAL, BRANCH_INTERNAL, ExtPrivKey, ExtPubKey, HARDENED};
 use dcr_rs::message::{message_hash, recover_message_pubkey, sign_message, verify_message};
 use dcr_rs::secp256k1::{Secp256k1, SecretKey};
 use dcr_rs::{Error, Network};

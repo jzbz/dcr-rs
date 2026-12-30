@@ -10,13 +10,13 @@
 
 use alloc::vec::Vec;
 
-use secp256k1::{ecdsa::Signature, All, Message, PublicKey, Secp256k1, SecretKey};
+use secp256k1::{All, Message, PublicKey, Secp256k1, SecretKey, ecdsa::Signature};
 
-use crate::address::{p2pkh_script, parse_stake_script, stake_p2pkh_script, AddressKind};
-use crate::hashing::hash160;
-use crate::sighash::{prefix_hash_all, signature_hash_all_cached, SIGHASH_ALL};
-use crate::tx::MsgTx;
 use crate::Error;
+use crate::address::{AddressKind, p2pkh_script, parse_stake_script, stake_p2pkh_script};
+use crate::hashing::hash160;
+use crate::sighash::{SIGHASH_ALL, prefix_hash_all, signature_hash_all_cached};
+use crate::tx::MsgTx;
 
 /// Sign input `idx` (P2PKH) and return the complete signature script.
 ///

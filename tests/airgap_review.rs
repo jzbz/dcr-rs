@@ -10,12 +10,12 @@
 
 use dcr_rs::address::p2pkh_script;
 use dcr_rs::airgap::{
-    decode_sign_request, encode_sign_request, sign_request, InputMeta, OutputMeta, SignRequest,
-    FORMAT_VERSION,
+    FORMAT_VERSION, InputMeta, OutputMeta, SignRequest, decode_sign_request, encode_sign_request,
+    sign_request,
 };
 use dcr_rs::hashing::hash160;
-use dcr_rs::hd::{ExtPrivKey, ExtPubKey, BRANCH_EXTERNAL, BRANCH_INTERNAL};
-use dcr_rs::secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1};
+use dcr_rs::hd::{BRANCH_EXTERNAL, BRANCH_INTERNAL, ExtPrivKey, ExtPubKey};
+use dcr_rs::secp256k1::{Message, PublicKey, Secp256k1, ecdsa::Signature};
 use dcr_rs::sighash::signature_hash_all;
 use dcr_rs::tx::{MsgTx, OutPoint, TxIn, TxOut};
 use dcr_rs::{Error, Network};

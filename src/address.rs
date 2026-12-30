@@ -11,9 +11,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::Error;
 use crate::hashing::{check_decode, check_encode_20, hash160};
 use crate::network::Network;
-use crate::Error;
 
 const OP_DUP: u8 = 0x76;
 const OP_HASH160: u8 = 0xa9;

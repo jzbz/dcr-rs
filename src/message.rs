@@ -20,11 +20,11 @@
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{All, Message, PublicKey, Secp256k1, SecretKey};
 
+use crate::Error;
 use crate::address::{Address, AddressKind};
 use crate::blake256::Blake256;
 use crate::hashing::hash160;
 use crate::tx::update_varint;
-use crate::Error;
 
 /// Domain-separation prefix used by `dcrd` / `dcrwallet` message signing.
 pub const MESSAGE_SIGN_HEADER: &[u8] = b"Decred Signed Message:\n";
@@ -103,7 +103,7 @@ pub fn verify_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hd::{ExtPrivKey, BRANCH_EXTERNAL};
+    use crate::hd::{BRANCH_EXTERNAL, ExtPrivKey};
     use crate::network::Network;
 
     #[test]

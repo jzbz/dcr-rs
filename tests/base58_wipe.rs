@@ -34,17 +34,17 @@ static DIRTY_FREES: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Recording {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        System.alloc_zeroed(layout)
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ARMED.try_with(Cell::get).unwrap_or(false) {
-            let dirty = (0..layout.size()).any(|i| ptr.add(i).read_volatile() != 0);
+            let dirty = (0..layout.size()).any(|i| unsafe { ptr.add(i).read_volatile() } != 0);
             if dirty {
                 DIRTY_FREES.fetch_add(1, Ordering::SeqCst);
             }
         }
-        System.dealloc(ptr, layout)
+        unsafe { System.dealloc(ptr, layout) }
     }
 }
 

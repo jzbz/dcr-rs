@@ -13,9 +13,9 @@
 //! 25-byte DUP HASH160 … CHECKSIG script). Only SigHashAll is implemented —
 //! a send/receive wallet never needs the other modes.
 
-use crate::blake256::{self, PublicBlake256};
-use crate::tx::{put_varint_slice, update_varint_public, varint_size, MsgTx};
 use crate::Error;
+use crate::blake256::{self, PublicBlake256};
+use crate::tx::{MsgTx, put_varint_slice, update_varint_public, varint_size};
 
 /// The SigHashAll hash-type word.
 pub const SIGHASH_ALL: u32 = 0x1;

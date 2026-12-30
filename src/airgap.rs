@@ -88,24 +88,24 @@ use minicbor::data::Type as CborType;
 use minicbor::{Decode, Decoder, Encode, Encoder};
 use secp256k1::{All, Secp256k1};
 
+use crate::Error;
 use crate::address::{
-    p2pkh_hash160, p2pkh_script, parse_op_return_data, parse_sstx_commitment, parse_stake_script,
-    stake_p2pkh_script, Address, AddressKind, StakeTag, OP_SSTX,
+    Address, AddressKind, OP_SSTX, StakeTag, p2pkh_hash160, p2pkh_script, parse_op_return_data,
+    parse_sstx_commitment, parse_stake_script, stake_p2pkh_script,
 };
 use crate::blake256::sum256_public;
 use crate::hashing::hash160;
 use crate::hd::{
-    ExtPrivKey, ExtPubKey, PrivBranchDeriver, PubBranchDeriver, BRANCH_EXTERNAL, BRANCH_INTERNAL,
+    BRANCH_EXTERNAL, BRANCH_INTERNAL, ExtPrivKey, ExtPubKey, PrivBranchDeriver, PubBranchDeriver,
 };
-use crate::message::{sign_message, COMPACT_SIGNATURE_LEN};
+use crate::message::{COMPACT_SIGNATURE_LEN, sign_message};
 use crate::network::Network;
 use crate::sighash::WitnessSighashCursor;
-use crate::sign::{sign_sighash_to_buf, verify_secret_matches_script, MAX_P2PKH_SIG_SCRIPT_LEN};
+use crate::sign::{MAX_P2PKH_SIG_SCRIPT_LEN, sign_sighash_to_buf, verify_secret_matches_script};
 use crate::tx::{
-    put_varint, varint_size, MsgTx, MAX_TX_IN_SEQUENCE, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX,
-    SER_FULL, SER_NO_WITNESS,
+    MAX_TX_IN_SEQUENCE, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, SER_FULL, SER_NO_WITNESS,
+    put_varint, varint_size,
 };
-use crate::Error;
 
 /// Version of the CBOR package layout. This is the ONLY version accepted; see
 /// the module docs for why accepting version 1 would reopen the amount attack.

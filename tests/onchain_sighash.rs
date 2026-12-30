@@ -13,7 +13,7 @@
 //!   spending tx  37564c16ef112d03c1fd44df93c0fd2703b057580797de6489463bcabfe5d954
 //!   both inputs spend P2PKH outputs
 
-use dcr_rs::secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1};
+use dcr_rs::secp256k1::{Message, PublicKey, Secp256k1, ecdsa::Signature};
 use dcr_rs::sighash::signature_hash_all;
 use dcr_rs::tx::MsgTx;
 
@@ -249,9 +249,9 @@ fn cached_prefix_hash_matches_the_uncached_sighash() {
 #[test]
 fn streaming_tx_hash_and_sighash_match_one_shot_across_chunk_boundaries() {
     use dcr_rs::blake256;
-    use dcr_rs::sighash::{prefix_hash_all, signature_hash_all_cached, SIGHASH_ALL};
+    use dcr_rs::sighash::{SIGHASH_ALL, prefix_hash_all, signature_hash_all_cached};
     use dcr_rs::tx::{
-        put_varint, OutPoint, TxIn, TxOut, MAX_TX_IN_SEQUENCE, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX,
+        MAX_TX_IN_SEQUENCE, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint, TxIn, TxOut, put_varint,
     };
 
     let n_in = 150usize;

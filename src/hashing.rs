@@ -14,8 +14,8 @@ use ripemd::{Digest, Ripemd160};
 #[cfg(all(not(feature = "digest-011"), feature = "digest-010"))]
 use ripemd_01::{Digest, Ripemd160};
 
-use crate::blake256;
 use crate::Error;
+use crate::blake256;
 
 /// `ripemd160(blake256(buf))` → 20 bytes.
 pub fn hash160(buf: &[u8]) -> [u8; 20] {

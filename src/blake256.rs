@@ -296,7 +296,16 @@ fn compress_words(h: &mut [u32; 8], m: &[u32; 16], counter: u64) {
     let t1 = (counter >> 32) as u32;
 
     // salt is always zero in Decred's usage.
-    let [mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7] = *h;
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+    ] = *h;
     let mut v8 = C[0];
     let mut v9 = C[1];
     let mut v10 = C[2];

@@ -8,10 +8,10 @@
 [package]
 name = "dcr-rs"
 version = "0.7.0"
-edition = "2021"
-# Set by the dependency floor, not by this crate's own source: zeroize 1.9,
+edition = "2024"
+# Matches edition = "2024" and the dependency floor: zeroize 1.9,
 # zeroize_derive 1.5 and the digest 0.11 hashes (sha2 0.11, hmac 0.13,
-# ripemd 0.2) declare 1.85. Embedded targets often sit on a pinned toolchain,
+# ripemd 0.2) all require 1.85. Embedded targets often sit on a pinned toolchain,
 # so state it rather than letting the failure surface from inside a
 # dependency. Lowering it means capping `zeroize` at 1.8 and going back to
 # sha2 0.10, hmac 0.12 and ripemd 0.1, which have no `zeroize` feature, so
