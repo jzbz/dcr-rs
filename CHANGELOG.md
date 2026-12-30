@@ -5,7 +5,7 @@ Notable changes per release. Dates are release dates; for versions before
 
 This library has **not** been independently audited. See [SECURITY.md](SECURITY.md).
 
-## Unreleased (targeting 0.7.0)
+## 0.7.0 — 2026-12-30
 
 **Breaking:** `ReviewSummary` (deliberately not `#[non_exhaustive]`) gained six
 fields (`network`, `account`, `inputs`, `tx_kind`, `op_returns`, `ticket`),

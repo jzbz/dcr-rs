@@ -95,7 +95,7 @@ curve math or standard KDFs.
 
 ```toml
 [dependencies]
-dcr-rs = "0.6"
+dcr-rs = "0.7"
 ```
 
 A published version never changes, and `Cargo.lock` records each one's
@@ -112,7 +112,7 @@ To depend on the signed tag directly instead:
 
 ```toml
 [dependencies]
-dcr-rs = { git = "https://github.com/jzbz/dcr-rs", tag = "v0.6.3" }
+dcr-rs = { git = "https://github.com/jzbz/dcr-rs", tag = "v0.7.0" }
 ```
 
 Use one source per dependency graph. A git `dcr-rs` and a registry `dcr-rs` are
@@ -183,8 +183,8 @@ guarantees.
 
 ## Versioning
 
-Pre-1.0, so under Cargo's rules the minor version is the breaking one: `0.6.x`
-releases are compatible with each other and `0.7.0` need not be. These bump the
+Pre-1.0, so under Cargo's rules the minor version is the breaking one: `0.7.x`
+releases are compatible with each other and `0.8.0` need not be. These bump the
 minor even when no Rust signature moves:
 
 - **A change to any derived key or address.** A restored seed has to produce
