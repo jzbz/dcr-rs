@@ -105,17 +105,91 @@ pub fn sign_stake_p2pkh_input_cached(
     Ok(build_sig_script(&sig, &compressed_pubkey))
 }
 
+/// Stack-allocated P2PKH signature script (`PUSH(der || hashType) PUSH(pubkey)`).
+/// Maximum DER signature is 72 B -> `1 + 72 + 1 + 1 + 33 = 108` B.
+#[cfg(feature = "airgap")]
+pub(crate) const MAX_P2PKH_SIG_SCRIPT_LEN: usize = 108;
+
+#[cfg(feature = "airgap")]
+pub(crate) struct SigScriptBuf {
+    buf: [u8; MAX_P2PKH_SIG_SCRIPT_LEN],
+    len: usize,
+}
+
+#[cfg(feature = "airgap")]
+impl SigScriptBuf {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Derive the compressed pubkey for `secret` and verify that it matches
+/// `prevout_script` on `tree` (`0` = plain P2PKH, `1` = mature stake-tagged
+/// P2PKH). Returns the 33-byte compressed pubkey on success.
+#[cfg(feature = "airgap")]
+pub(crate) fn verify_secret_matches_script(
+    secp: &Secp256k1<All>,
+    secret: &SecretKey,
+    tree: u8,
+    prevout_script: &[u8],
+) -> Result<[u8; 33], Error> {
+    match tree {
+        0 => {
+            let compressed_pubkey = PublicKey::from_secret_key(secp, secret).serialize();
+            if prevout_script != p2pkh_script(&hash160(&compressed_pubkey)) {
+                return Err(Error::ScriptMismatch);
+            }
+            Ok(compressed_pubkey)
+        }
+        1 => {
+            let (tag, kind, _) = parse_stake_script(prevout_script).ok_or(Error::ScriptMismatch)?;
+            if kind != AddressKind::P2pkh || !tag.is_spendable_as_coin() {
+                return Err(Error::ScriptMismatch);
+            }
+            let compressed_pubkey = PublicKey::from_secret_key(secp, secret).serialize();
+            if prevout_script != stake_p2pkh_script(tag, &hash160(&compressed_pubkey)) {
+                return Err(Error::ScriptMismatch);
+            }
+            Ok(compressed_pubkey)
+        }
+        _ => Err(Error::InvalidRequest("unsupported transaction tree")),
+    }
+}
+
+/// Sign a precomputed sighash with `secret` and encode `PUSH(der || hashType)
+/// PUSH(compressed_pubkey)` on the stack without heap allocation.
+#[cfg(feature = "airgap")]
+pub(crate) fn sign_sighash_to_buf(
+    secp: &Secp256k1<All>,
+    sighash: [u8; 32],
+    secret: &SecretKey,
+    compressed_pubkey: &[u8; 33],
+) -> SigScriptBuf {
+    let msg = Message::from_digest(sighash);
+    let mut sig: Signature = secp.sign_ecdsa(&msg, secret);
+    // Defense in depth — normalize even though sign_ecdsa already produces low-S.
+    sig.normalize_s();
+    let (buf, len) = encode_sig_script_array(&sig, compressed_pubkey);
+    SigScriptBuf { buf, len }
+}
+
 /// `PUSH(der ‖ hashType) PUSH(pubkey)` with canonical single-byte pushes (a DER
 /// signature is at most 72 bytes and a compressed pubkey is 33, so both operands
 /// are < 76 and the length byte *is* the push opcode).
-fn build_sig_script(sig: &Signature, pubkey: &[u8; 33]) -> Vec<u8> {
+fn encode_sig_script_array(sig: &Signature, pubkey: &[u8; 33]) -> ([u8; 108], usize) {
     let der = sig.serialize_der();
-    debug_assert!(der.len() + 1 < 76);
-    let mut s = Vec::with_capacity(1 + der.len() + 1 + 1 + pubkey.len());
-    s.push((der.len() + 1) as u8);
-    s.extend_from_slice(&der);
-    s.push(SIGHASH_ALL as u8);
-    s.push(pubkey.len() as u8);
-    s.extend_from_slice(pubkey);
-    s
+    let der_len = der.len();
+    debug_assert!(der_len + 1 < 76);
+    let mut buf = [0u8; 108];
+    buf[0] = (der_len + 1) as u8;
+    buf[1..1 + der_len].copy_from_slice(&der);
+    buf[1 + der_len] = SIGHASH_ALL as u8;
+    buf[2 + der_len] = pubkey.len() as u8;
+    buf[3 + der_len..3 + der_len + 33].copy_from_slice(pubkey);
+    (buf, 3 + der_len + 33)
+}
+
+fn build_sig_script(sig: &Signature, pubkey: &[u8; 33]) -> Vec<u8> {
+    let (buf, len) = encode_sig_script_array(sig, pubkey);
+    buf[..len].to_vec()
 }

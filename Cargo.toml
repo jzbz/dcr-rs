@@ -78,11 +78,11 @@ bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 # decoder's intermediates sit) untouched. The Vec impl clears the full capacity.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 bip39 = { version = "2.1", default-features = false, features = ["alloc", "zeroize"], optional = true }
-# Pinned to the 0.24 line: the airgap format's derived CBOR layout must stay
-# byte-identical, and the derive macro's attribute semantics are part of that.
-# Note `#[b(n)]` means *borrowed*, not bytes — byte-string fields need
-# `#[cbor(n(n), with = "minicbor::bytes")]`, which is what FORMAT_VERSION 3 uses.
-minicbor = { version = "0.24", default-features = false, features = ["alloc", "derive"], optional = true }
+# Manual Encode/Decode in `src/airgap.rs` avoids `minicbor/derive` (dropping
+# `minicbor-derive`, `syn`, `quote`, `proc-macro2`, and `unicode-ident` from the
+# build TCB), bounds unknown-field CBOR skipping in O(1) stack with zero heap
+# allocation, and gates `format_version` before decoding the remaining fields.
+minicbor = { version = "0.24", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 hex = "0.4"
