@@ -159,6 +159,14 @@ pub(crate) fn update_varint(h: &mut crate::blake256::Blake256, val: u64) {
     h.update(&buf[..n]);
 }
 
+/// Feed a dcrd-compatible compact-size varint into a non-wiping public
+/// BLAKE-256 hasher in a single `update` call.
+pub(crate) fn update_varint_public(h: &mut crate::blake256::PublicBlake256, val: u64) {
+    let mut buf = [0u8; 9];
+    let n = put_varint_slice(&mut buf, val);
+    h.update(&buf[..n]);
+}
+
 /// Number of bytes [`put_varint`] writes for `val`.
 pub const fn varint_size(val: u64) -> usize {
     if val < 0xfd {
@@ -368,13 +376,14 @@ impl MsgTx {
         Some(off + 8)
     }
 
-    /// Stream the no-witness prefix serialization into `Blake256` with staged
-    /// per-input (41 B), per-output header (10 B), and footer (8 B) chunks so
-    /// large transactions hash in O(1) stack memory with minimal `update` calls.
+    /// Stream the no-witness prefix serialization into `PublicBlake256` with
+    /// staged per-input (41 B), per-output header (10 B), and footer (8 B)
+    /// chunks so large transactions hash in O(1) stack memory with minimal
+    /// `update` calls and no secret-wiping fences on public wire bytes.
     fn hash_prefix_streaming(&self) -> [u8; 32] {
-        let mut h = crate::blake256::Blake256::new();
+        let mut h = crate::blake256::PublicBlake256::new();
         h.update(&self.ser_version(SER_NO_WITNESS).to_le_bytes());
-        update_varint(&mut h, self.tx_in.len() as u64);
+        update_varint_public(&mut h, self.tx_in.len() as u64);
         let mut in_buf = [0u8; 41];
         for ti in &self.tx_in {
             in_buf[..32].copy_from_slice(&ti.previous_outpoint.hash);
@@ -383,13 +392,13 @@ impl MsgTx {
             in_buf[37..41].copy_from_slice(&ti.sequence.to_le_bytes());
             h.update(&in_buf);
         }
-        update_varint(&mut h, self.tx_out.len() as u64);
+        update_varint_public(&mut h, self.tx_out.len() as u64);
         let mut out_hdr = [0u8; 10];
         for to in &self.tx_out {
             out_hdr[..8].copy_from_slice(&(to.value as u64).to_le_bytes());
             out_hdr[8..10].copy_from_slice(&to.version.to_le_bytes());
             h.update(&out_hdr);
-            update_varint(&mut h, to.pk_script.len() as u64);
+            update_varint_public(&mut h, to.pk_script.len() as u64);
             h.update(&to.pk_script);
         }
         let mut tail = [0u8; 8];
@@ -445,7 +454,7 @@ impl MsgTx {
         const PREFIX_STACK_CAP: usize = 256;
         let mut stack = [0u8; PREFIX_STACK_CAP];
         if let Some(len) = self.encode_prefix_into(&mut stack) {
-            return crate::blake256::sum256(&stack[..len]);
+            return crate::blake256::sum256_public(&stack[..len]);
         }
         self.hash_prefix_streaming()
     }
@@ -614,6 +623,27 @@ impl MsgTx {
         buf: &[u8],
         out_index: u32,
     ) -> Result<Option<TxOutRef<'_>>, Error> {
+        Self::extract_prefix_output_inner(buf, out_index, false)
+    }
+
+    /// Extract the borrowed output at `out_index` from a prefix buffer that was
+    /// **already** canonically validated to EOF by [`Self::extract_prefix_output`],
+    /// stopping immediately once `out_index` is reached (or returning `Ok(None)`
+    /// without scanning if `out_index >= n_out`).
+    #[cfg(feature = "airgap")]
+    pub(crate) fn extract_prefix_output_verified(
+        buf: &[u8],
+        out_index: u32,
+    ) -> Result<Option<TxOutRef<'_>>, Error> {
+        Self::extract_prefix_output_inner(buf, out_index, true)
+    }
+
+    #[cfg(any(feature = "airgap", test))]
+    fn extract_prefix_output_inner(
+        buf: &[u8],
+        out_index: u32,
+        stop_after_target: bool,
+    ) -> Result<Option<TxOutRef<'_>>, Error> {
         let mut pos = 0usize;
         let ver_word = read_u32(buf, &mut pos)?;
         let ser_type = ((ver_word >> 16) & 0xffff) as u16;
@@ -626,6 +656,9 @@ impl MsgTx {
 
         let n_out = read_count(buf, &mut pos, 11)?;
         let target = out_index as usize;
+        if stop_after_target && target >= n_out {
+            return Ok(None);
+        }
         let mut found = None;
         for i in 0..n_out {
             let rem = &buf[pos..];
@@ -647,11 +680,15 @@ impl MsgTx {
                 (value, version, pk_script)
             };
             if i == target {
-                found = Some(TxOutRef {
+                let out = TxOutRef {
                     value,
                     version,
                     pk_script,
-                });
+                };
+                if stop_after_target {
+                    return Ok(Some(out));
+                }
+                found = Some(out);
             }
         }
 

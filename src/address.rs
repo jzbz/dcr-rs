@@ -11,7 +11,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::hashing::{check_decode, check_encode, hash160};
+use crate::hashing::{check_decode, check_encode_20, hash160};
 use crate::network::Network;
 use crate::Error;
 
@@ -218,7 +218,7 @@ impl Address {
             AddressKind::P2pkh => self.network.p2pkh_addr_id(),
             AddressKind::P2sh => self.network.p2sh_addr_id(),
         };
-        check_encode(&self.hash, prefix)
+        check_encode_20(&self.hash, prefix)
     }
 
     /// The pkScript paying this address.
@@ -456,5 +456,88 @@ mod tests {
         padded[1] = 31;
         padded.push(0xaa);
         assert!(parse_sstx_commitment(&padded).is_none());
+    }
+
+    #[test]
+    fn sstx_commitment_p2sh_and_stake_p2sh_roundtrip() {
+        let script =
+            build_sstx_commitment_script(AddressKind::P2sh, &HASH160, 4_250_000_000, 0x5659)
+                .unwrap();
+        let parsed = parse_sstx_commitment(&script).unwrap();
+        assert_eq!(parsed.kind, AddressKind::P2sh);
+        assert_eq!(parsed.hash, HASH160);
+        assert_eq!(parsed.amount, 4_250_000_000);
+        assert_eq!(parsed.fee_limits, 0x5659);
+        assert_eq!(
+            parsed.address(Network::Mainnet),
+            Address::p2sh(HASH160, Network::Mainnet)
+        );
+        // Negative amounts are refused.
+        assert!(matches!(
+            build_sstx_commitment_script(AddressKind::P2pkh, &HASH160, -1, 0),
+            Err(Error::InvalidRequest("negative ticket commitment amount"))
+        ));
+
+        for tag in [
+            StakeTag::Sstx,
+            StakeTag::Ssgen,
+            StakeTag::Ssrtx,
+            StakeTag::SstxChange,
+        ] {
+            let p2sh = stake_p2sh_script(tag, &HASH160);
+            assert_eq!(
+                parse_stake_script(&p2sh),
+                Some((tag, AddressKind::P2sh, HASH160))
+            );
+            let p2pkh = stake_p2pkh_script(tag, &HASH160);
+            assert_eq!(
+                parse_stake_script(&p2pkh),
+                Some((tag, AddressKind::P2pkh, HASH160))
+            );
+        }
+        assert!(parse_stake_script(&[0x76, 0xa9]).is_none());
+    }
+
+    #[test]
+    fn parse_op_return_data_edge_cases() {
+        // Non-OP_RETURN or empty script.
+        assert_eq!(parse_op_return_data(&[]), None);
+        assert_eq!(parse_op_return_data(&[0x76]), None);
+
+        // Bare OP_RETURN and OP_RETURN OP_0.
+        assert_eq!(parse_op_return_data(&[OP_RETURN]), Some(&[][..]));
+        assert_eq!(parse_op_return_data(&[OP_RETURN, 0x00]), Some(&[][..]));
+        assert_eq!(parse_op_return_data(&[OP_RETURN, 0x00, 0x01]), None);
+
+        // Direct push (1..=75 bytes).
+        assert_eq!(
+            parse_op_return_data(&[OP_RETURN, 0x03, 1, 2, 3]),
+            Some(&[1u8, 2, 3][..])
+        );
+        // Truncated and trailing bytes refused.
+        assert_eq!(parse_op_return_data(&[OP_RETURN, 0x03, 1, 2]), None);
+        assert_eq!(parse_op_return_data(&[OP_RETURN, 0x02, 1, 2, 3]), None);
+
+        // OP_PUSHDATA1 minimal (>= 0x4c) accepted; non-minimal (< 0x4c) refused.
+        let mut pd1 = alloc::vec![OP_RETURN, OP_PUSHDATA1, 0x4c];
+        pd1.extend_from_slice(&[0xab; 0x4c]);
+        assert_eq!(parse_op_return_data(&pd1), Some(&[0xab; 0x4c][..]));
+        let mut pd1_non_min = alloc::vec![OP_RETURN, OP_PUSHDATA1, 0x4b];
+        pd1_non_min.extend_from_slice(&[0xab; 0x4b]);
+        assert_eq!(parse_op_return_data(&pd1_non_min), None);
+        // Truncated OP_PUSHDATA1.
+        assert_eq!(parse_op_return_data(&[OP_RETURN, OP_PUSHDATA1]), None);
+        assert_eq!(parse_op_return_data(&pd1[..pd1.len() - 1]), None);
+
+        // OP_PUSHDATA2 minimal (> 0xff) accepted; non-minimal (<= 0xff) refused.
+        let mut pd2 = alloc::vec![OP_RETURN, OP_PUSHDATA2, 0x00, 0x01]; // len = 256
+        pd2.extend_from_slice(&[0xcd; 256]);
+        assert_eq!(parse_op_return_data(&pd2), Some(&[0xcd; 256][..]));
+        let mut pd2_non_min = alloc::vec![OP_RETURN, OP_PUSHDATA2, 0xff, 0x00]; // len = 255
+        pd2_non_min.extend_from_slice(&[0xcd; 255]);
+        assert_eq!(parse_op_return_data(&pd2_non_min), None);
+        // Truncated OP_PUSHDATA2.
+        assert_eq!(parse_op_return_data(&[OP_RETURN, OP_PUSHDATA2, 0x00]), None);
+        assert_eq!(parse_op_return_data(&pd2[..pd2.len() - 1]), None);
     }
 }

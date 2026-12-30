@@ -44,6 +44,149 @@ const SIGMA: [[usize; 16]; 10] = [
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
 
+#[derive(Clone)]
+struct Blake256Core {
+    h: [u32; 8],
+    buf: [u8; BLOCK_LEN],
+    buf_len: usize,
+    /// Message bits compressed so far (full blocks only).
+    compressed_bits: u64,
+}
+
+impl Blake256Core {
+    fn new() -> Self {
+        Blake256Core {
+            h: IV,
+            buf: [0u8; BLOCK_LEN],
+            buf_len: 0,
+            compressed_bits: 0,
+        }
+    }
+
+    fn wipe(&mut self) {
+        use zeroize::Zeroize;
+        // `buf` holds raw message bytes and `h` the chaining state. `buf_len` and
+        // `compressed_bits` are lengths, not secrets, and each extra `zeroize`
+        // emits its own compiler fence — measurably so on short inputs, which is
+        // most of what this crate hashes — so they are left alone.
+        self.buf.zeroize();
+        self.h.zeroize();
+    }
+
+    fn update<const WIPE: bool>(&mut self, mut data: &[u8]) {
+        // Top up a partially filled buffer first.
+        if self.buf_len > 0 {
+            let take = (BLOCK_LEN - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == BLOCK_LEN {
+                self.compressed_bits += (BLOCK_LEN as u64) * 8;
+                compress_block::<WIPE>(&mut self.h, &self.buf, self.compressed_bits);
+                self.buf_len = 0;
+            }
+            if data.is_empty() {
+                // Everything fit in the buffer; don't let the remainder logic
+                // below clobber buf_len.
+                return;
+            }
+        }
+
+        // Full blocks straight from the input without staging copies or
+        // unconditional zeroize fences when `data.len() < BLOCK_LEN`.
+        let mut chunks = data.chunks_exact(BLOCK_LEN);
+        for blk in &mut chunks {
+            self.compressed_bits += (BLOCK_LEN as u64) * 8;
+            let block: &[u8; BLOCK_LEN] = blk.try_into().unwrap();
+            compress_block::<WIPE>(&mut self.h, block, self.compressed_bits);
+        }
+
+        let rem = chunks.remainder();
+        self.buf[..rem.len()].copy_from_slice(rem);
+        self.buf_len = rem.len();
+    }
+
+    fn update_zeros<const WIPE: bool>(&mut self, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.buf_len > 0 {
+            let take = (BLOCK_LEN - self.buf_len).min(count);
+            self.buf[self.buf_len..self.buf_len + take].fill(0);
+            self.buf_len += take;
+            count -= take;
+            if self.buf_len == BLOCK_LEN {
+                self.compressed_bits += (BLOCK_LEN as u64) * 8;
+                compress_block::<WIPE>(&mut self.h, &self.buf, self.compressed_bits);
+                self.buf_len = 0;
+            }
+            if count == 0 {
+                return;
+            }
+        }
+
+        const ZERO_WORDS: [u32; 16] = [0u32; 16];
+        while count >= BLOCK_LEN {
+            self.compressed_bits += (BLOCK_LEN as u64) * 8;
+            compress_words(&mut self.h, &ZERO_WORDS, self.compressed_bits);
+            count -= BLOCK_LEN;
+        }
+
+        if count > 0 {
+            self.buf[..count].fill(0);
+            self.buf_len = count;
+        }
+    }
+
+    fn finalize_in_place<const WIPE: bool>(&mut self) -> [u8; OUT_LEN] {
+        let rem = self.buf_len;
+        let total_bits = self.compressed_bits + (rem as u64) * 8;
+
+        // Padding: 0x80, zeros, a 0x01 terminator bit before the 64-bit BE
+        // length. If the remainder leaves no room for the 9 trailing bytes,
+        // emit two blocks.
+        let mut last = [0u8; BLOCK_LEN];
+        last[..rem].copy_from_slice(&self.buf[..rem]);
+        last[rem] = 0x80;
+
+        if rem <= 55 {
+            // Single final block holds data bits + length.
+            last[55] |= 0x01;
+            last[56..].copy_from_slice(&total_bits.to_be_bytes());
+            // The counter must reflect the message bits in THIS block: zero
+            // for a padding-only block (message was a multiple of 64 bytes).
+            let counter = if rem == 0 && total_bits != 0 {
+                0
+            } else {
+                total_bits
+            };
+            compress_block::<WIPE>(&mut self.h, &last, counter);
+            if WIPE {
+                use zeroize::Zeroize;
+                last.zeroize();
+            }
+        } else {
+            // First padding block carries the remaining data bits (counter =
+            // total), second block is length-only (counter = 0).
+            compress_block::<WIPE>(&mut self.h, &last, total_bits);
+            if WIPE {
+                use zeroize::Zeroize;
+                last.zeroize();
+            }
+            let mut tail = [0u8; BLOCK_LEN];
+            tail[55] |= 0x01;
+            tail[56..].copy_from_slice(&total_bits.to_be_bytes());
+            compress_block::<WIPE>(&mut self.h, &tail, 0);
+            if WIPE {
+                use zeroize::Zeroize;
+                tail.zeroize();
+            }
+        }
+
+        digest_from_words(&self.h)
+    }
+}
+
 /// Incremental BLAKE-256 hasher.
 ///
 /// ```
@@ -54,11 +197,7 @@ const SIGMA: [[usize; 16]; 10] = [
 /// ```
 #[derive(Clone)]
 pub struct Blake256 {
-    h: [u32; 8],
-    buf: [u8; BLOCK_LEN],
-    buf_len: usize,
-    /// Message bits compressed so far (full blocks only).
-    compressed_bits: u64,
+    core: Blake256Core,
 }
 
 impl Default for Blake256 {
@@ -77,13 +216,7 @@ impl Default for Blake256 {
 /// locals live in registers/stack that Rust gives no way to scrub.
 impl Drop for Blake256 {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
-        // `buf` holds raw message bytes and `h` the chaining state. `buf_len` and
-        // `compressed_bits` are lengths, not secrets, and each extra `zeroize`
-        // emits its own compiler fence — measurably so on short inputs, which is
-        // most of what this crate hashes — so they are left alone.
-        self.buf.zeroize();
-        self.h.zeroize();
+        self.core.wipe();
     }
 }
 
@@ -91,111 +224,62 @@ impl Blake256 {
     /// Fresh hasher state.
     pub fn new() -> Self {
         Blake256 {
-            h: IV,
-            buf: [0u8; BLOCK_LEN],
-            buf_len: 0,
-            compressed_bits: 0,
+            core: Blake256Core::new(),
         }
-    }
-
-    /// Compress one 64-byte block. `counter` is the total message bit length
-    /// this block commits to (0 for a padding-only final block — the BLAKE
-    /// edge case).
-    fn compress(&mut self, block: &[u8; BLOCK_LEN], counter: u64) {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            *word = read_be_u32(block, i * 4);
-        }
-        compress_words(&mut self.h, &m, counter);
     }
 
     /// Absorb message bytes. May be called any number of times.
-    pub fn update(&mut self, mut data: &[u8]) {
-        // Top up a partially filled buffer first.
-        if self.buf_len > 0 {
-            let take = (BLOCK_LEN - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == BLOCK_LEN {
-                use zeroize::Zeroize;
-                self.compressed_bits += (BLOCK_LEN as u64) * 8;
-                let mut block = self.buf;
-                self.compress(&block, self.compressed_bits);
-                block.zeroize();
-                self.buf_len = 0;
-            }
-            if data.is_empty() {
-                // Everything fit in the buffer; don't let the remainder logic
-                // below clobber buf_len.
-                return;
-            }
-        }
-
-        // Full blocks straight from the input. `compress` takes an array
-        // reference, so each block is staged through `b`. Passing
-        // `blk.try_into()` instead removes that copy from the source but not
-        // from the object code: LLVM elides it either way, and the emitted
-        // assembly is byte-identical on x86-64 and on thumbv7em-none-eabihf
-        // at the 1.85 MSRV. Left as written, mirroring the buffered path
-        // above — which cannot drop its copy, since `self.buf` is borrowed
-        // from the `self` that `compress` needs mutably.
-        let mut chunks = data.chunks_exact(BLOCK_LEN);
-        {
-            use zeroize::Zeroize;
-            let mut b = [0u8; BLOCK_LEN];
-            for blk in &mut chunks {
-                self.compressed_bits += (BLOCK_LEN as u64) * 8;
-                b.copy_from_slice(blk);
-                self.compress(&b, self.compressed_bits);
-            }
-            b.zeroize();
-        }
-
-        let rem = chunks.remainder();
-        self.buf[..rem.len()].copy_from_slice(rem);
-        self.buf_len = rem.len();
+    pub fn update(&mut self, data: &[u8]) {
+        self.core.update::<true>(data);
     }
 
     /// Consume the hasher and return the 32-byte digest.
     pub fn finalize(mut self) -> [u8; OUT_LEN] {
-        let rem = self.buf_len;
-        let total_bits = self.compressed_bits + (rem as u64) * 8;
+        self.core.finalize_in_place::<true>()
+    }
+}
 
-        // Padding: 0x80, zeros, a 0x01 terminator bit before the 64-bit BE
-        // length. If the remainder leaves no room for the 9 trailing bytes,
-        // emit two blocks.
-        use zeroize::Zeroize;
-        let mut last = [0u8; BLOCK_LEN];
-        last[..rem].copy_from_slice(&self.buf[..rem]);
-        last[rem] = 0x80;
+/// Non-wiping incremental BLAKE-256 hasher for strictly public data
+/// (transaction prefixes, sighash witness commitments).
+#[derive(Clone)]
+pub(crate) struct PublicBlake256 {
+    core: Blake256Core,
+}
 
-        if rem <= 55 {
-            // Single final block holds data bits + length.
-            last[55] |= 0x01;
-            last[56..].copy_from_slice(&total_bits.to_be_bytes());
-            // The counter must reflect the message bits in THIS block: zero
-            // for a padding-only block (message was a multiple of 64 bytes).
-            let counter = if rem == 0 && total_bits != 0 {
-                0
-            } else {
-                total_bits
-            };
-            self.compress(&last, counter);
-            last.zeroize();
-        } else {
-            // First padding block carries the remaining data bits (counter =
-            // total), second block is length-only (counter = 0).
-            self.compress(&last, total_bits);
-            last.zeroize();
-            let mut tail = [0u8; BLOCK_LEN];
-            tail[55] |= 0x01;
-            tail[56..].copy_from_slice(&total_bits.to_be_bytes());
-            self.compress(&tail, 0);
-            tail.zeroize();
+impl PublicBlake256 {
+    pub(crate) fn new() -> Self {
+        PublicBlake256 {
+            core: Blake256Core::new(),
         }
+    }
 
-        digest_from_words(&self.h)
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.core.update::<false>(data);
+    }
+
+    pub(crate) fn update_zeros(&mut self, count: usize) {
+        self.core.update_zeros::<false>(count);
+    }
+
+    pub(crate) fn finalize(mut self) -> [u8; OUT_LEN] {
+        self.core.finalize_in_place::<false>()
+    }
+}
+
+/// Compress one 64-byte block into `h`. `counter` is the total message bit
+/// length this block commits to (0 for a padding-only final block — the BLAKE
+/// edge case). When `WIPE` is true, zeroizes the unpacked message-word buffer
+/// `m` on exit so secret-hashing paths do not leave message words on the stack.
+#[inline]
+fn compress_block<const WIPE: bool>(h: &mut [u32; 8], block: &[u8; BLOCK_LEN], counter: u64) {
+    let mut m = [0u32; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        *word = read_be_u32(block, i * 4);
+    }
+    compress_words(h, &m, counter);
+    if WIPE {
+        use zeroize::Zeroize;
+        m.zeroize();
     }
 }
 
@@ -351,16 +435,55 @@ pub(crate) fn sum256_68(data: &[u8; 68]) -> [u8; OUT_LEN] {
     digest_from_words(&h)
 }
 
-/// One-shot BLAKE-256.
-///
-/// Short inputs (`<= 119` bytes, covering addresses, compressed keys, extended
-/// keys, and small witness hashes) bypass the incremental `Blake256` state
-/// while preserving the same zeroize-on-exit discipline for buffers and
-/// chaining state because callers hash secret material (such as `dprv` keys in
-/// [`crate::hd`]) through this function.
-pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
-    use zeroize::Zeroize;
+/// One-shot double BLAKE-256 checksum (`blake256(blake256(data))[..4]`) over a
+/// public 22-byte address body (`2-byte prefix || 20-byte hash160`), skipping
+/// intermediate byte serialization and secret-wiping fences.
+pub(crate) fn sum256d_22(data: &[u8; 22]) -> [u8; 4] {
+    let mut h1 = IV;
+    let m1 = [
+        read_be_u32(data, 0),
+        read_be_u32(data, 4),
+        read_be_u32(data, 8),
+        read_be_u32(data, 12),
+        read_be_u32(data, 16),
+        u32::from_be_bytes([data[20], data[21], 0x80, 0]),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        22 * 8,
+    ];
+    compress_words(&mut h1, &m1, 22 * 8);
 
+    let mut h2 = IV;
+    let m2 = [
+        h1[0],
+        h1[1],
+        h1[2],
+        h1[3],
+        h1[4],
+        h1[5],
+        h1[6],
+        h1[7],
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        32 * 8,
+    ];
+    compress_words(&mut h2, &m2, 32 * 8);
+    h2[0].to_be_bytes()
+}
+
+fn sum256_impl<const WIPE: bool>(data: &[u8]) -> [u8; OUT_LEN] {
     let len = data.len();
     if len <= 55 {
         let mut h = IV;
@@ -376,9 +499,12 @@ pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
         }
         compress_words(&mut h, &m, total_bits);
         let out = digest_from_words(&h);
-        last.zeroize();
-        m.zeroize();
-        h.zeroize();
+        if WIPE {
+            use zeroize::Zeroize;
+            last.zeroize();
+            m.zeroize();
+            h.zeroize();
+        }
         return out;
     }
     if len <= 119 {
@@ -412,8 +538,11 @@ pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
                 total_bits as u32,
             ];
             compress_words(&mut h, &tail, 0);
-            b0.zeroize();
-            m0.zeroize();
+            if WIPE {
+                use zeroize::Zeroize;
+                b0.zeroize();
+                m0.zeroize();
+            }
         } else {
             let mut m0 = [0u32; 16];
             for (i, word) in m0.iter_mut().enumerate() {
@@ -432,17 +561,46 @@ pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
             }
             let counter = if rem == 0 { 0 } else { total_bits };
             compress_words(&mut h, &m1, counter);
-            m0.zeroize();
-            b1.zeroize();
-            m1.zeroize();
+            if WIPE {
+                use zeroize::Zeroize;
+                m0.zeroize();
+                b1.zeroize();
+                m1.zeroize();
+            }
         }
         let out = digest_from_words(&h);
-        h.zeroize();
+        if WIPE {
+            use zeroize::Zeroize;
+            h.zeroize();
+        }
         return out;
     }
-    let mut st = Blake256::new();
-    st.update(data);
-    st.finalize()
+    if WIPE {
+        let mut st = Blake256::new();
+        st.update(data);
+        st.finalize()
+    } else {
+        let mut st = PublicBlake256::new();
+        st.update(data);
+        st.finalize()
+    }
+}
+
+/// One-shot BLAKE-256.
+///
+/// Short inputs (`<= 119` bytes, covering addresses, compressed keys, extended
+/// keys, and small witness hashes) bypass the incremental `Blake256` state
+/// while preserving the same zeroize-on-exit discipline for buffers and
+/// chaining state because callers hash secret material (such as `dprv` keys in
+/// [`crate::hd`]) through this function.
+pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
+    sum256_impl::<true>(data)
+}
+
+/// One-shot BLAKE-256 for strictly public wire/address bytes, avoiding
+/// volatile zeroize fences on public payloads.
+pub(crate) fn sum256_public(data: &[u8]) -> [u8; OUT_LEN] {
+    sum256_impl::<false>(data)
 }
 
 /// `blake256(blake256(x))` — used by the base58check checksum. Not by the txid:
@@ -631,9 +789,46 @@ mod tests {
         ];
         for &(n, want) in WANT {
             let mut h = Blake256::new();
-            h.compressed_bits = PRESET_BITS;
+            h.core.compressed_bits = PRESET_BITS;
             h.update(&pattern(n));
             assert_eq!(hex(&h.finalize()), want, "preset counter, len {n}");
+        }
+    }
+
+    #[test]
+    fn public_helpers_and_update_zeros_match_wiping_blake256() {
+        for n in 0..=260 {
+            let data = pattern(n);
+            assert_eq!(sum256_public(&data), sum256(&data), "sum256_public len {n}");
+        }
+
+        for seed in 0u8..8 {
+            let mut body = [0u8; 22];
+            for (i, b) in body.iter_mut().enumerate() {
+                *b = seed.wrapping_mul(31).wrapping_add(i as u8);
+            }
+            let want = sum256d(&body);
+            assert_eq!(sum256d_22(&body), want[..4]);
+        }
+
+        // Exercise every alignment of prefix + zeros + suffix in PublicBlake256::update_zeros.
+        for prefix_len in [0usize, 1, 5, 55, 56, 63, 64, 65, 127] {
+            let prefix = pattern(prefix_len);
+            for zero_len in [0usize, 1, 2, 7, 55, 56, 63, 64, 65, 127, 128, 129, 195] {
+                let mut ref_buf = prefix.clone();
+                ref_buf.resize(prefix_len + zero_len, 0);
+                ref_buf.extend_from_slice(b"tail!");
+
+                let mut h = PublicBlake256::new();
+                h.update(&prefix);
+                h.update_zeros(zero_len);
+                h.update(b"tail!");
+                assert_eq!(
+                    h.finalize(),
+                    sum256(&ref_buf),
+                    "prefix={prefix_len} zeros={zero_len}"
+                );
+            }
         }
     }
 }

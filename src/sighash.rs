@@ -13,8 +13,8 @@
 //! 25-byte DUP HASH160 … CHECKSIG script). Only SigHashAll is implemented —
 //! a send/receive wallet never needs the other modes.
 
-use crate::blake256::{self, Blake256};
-use crate::tx::{put_varint_slice, update_varint, varint_size, MsgTx};
+use crate::blake256::{self, PublicBlake256};
+use crate::tx::{put_varint_slice, update_varint_public, varint_size, MsgTx};
 use crate::Error;
 
 /// The SigHashAll hash-type word.
@@ -27,15 +27,13 @@ const SIGHASH_SERIALIZE_WITNESS: u32 = 3;
 /// stack frames small for bare-metal `no_std` targets.
 const WITNESS_STACK_CAP: usize = 256;
 
-fn feed_zeros(h: &mut Blake256, mut count: usize) {
-    const ZEROS: [u8; 64] = [0u8; 64];
-    while count >= ZEROS.len() {
-        h.update(&ZEROS);
-        count -= ZEROS.len();
-    }
-    if count > 0 {
-        h.update(&ZEROS[..count]);
-    }
+#[inline]
+fn finalize_sighash(prefix_hash: &[u8; 32], witness_hash: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 4 + 64];
+    buf[..4].copy_from_slice(&SIGHASH_ALL.to_le_bytes());
+    buf[4..36].copy_from_slice(prefix_hash);
+    buf[36..].copy_from_slice(witness_hash);
+    blake256::sum256_68(&buf)
 }
 
 /// The prefix half of the SigHashAll signature hash.
@@ -80,13 +78,22 @@ pub fn signature_hash_all_cached(
     sign_script: &[u8],
     prefix_hash: &[u8; 32],
 ) -> Result<[u8; 32], Error> {
-    if idx >= tx.tx_in.len() {
+    signature_hash_all_for_count(tx.version, tx.tx_in.len(), idx, sign_script, prefix_hash)
+}
+
+pub(crate) fn signature_hash_all_for_count(
+    tx_version: u16,
+    n_in: usize,
+    idx: usize,
+    sign_script: &[u8],
+    prefix_hash: &[u8; 32],
+) -> Result<[u8; 32], Error> {
+    if idx >= n_in {
         return Err(Error::SigHashIndex);
     }
 
     // ---- witness hash (commits sign_script for idx, empty for the rest) ----
-    let n_in = tx.tx_in.len();
-    let wver = (tx.version as u32) | (SIGHASH_SERIALIZE_WITNESS << 16);
+    let wver = (tx_version as u32) | (SIGHASH_SERIALIZE_WITNESS << 16);
     let witness_size = 4usize
         .saturating_add(varint_size(n_in as u64))
         .saturating_add(n_in - 1)
@@ -100,22 +107,118 @@ pub fn signature_hash_all_cached(
         off += idx;
         off += put_varint_slice(&mut wbuf[off..], sign_script.len() as u64);
         wbuf[off..off + sign_script.len()].copy_from_slice(sign_script);
-        blake256::sum256(&wbuf[..witness_size])
+        blake256::sum256_public(&wbuf[..witness_size])
     } else {
-        let mut h = Blake256::new();
+        let mut h = PublicBlake256::new();
         h.update(&wver.to_le_bytes());
-        update_varint(&mut h, n_in as u64);
-        feed_zeros(&mut h, idx);
-        update_varint(&mut h, sign_script.len() as u64);
+        update_varint_public(&mut h, n_in as u64);
+        h.update_zeros(idx);
+        update_varint_public(&mut h, sign_script.len() as u64);
         h.update(sign_script);
-        feed_zeros(&mut h, n_in - 1 - idx);
+        h.update_zeros(n_in - 1 - idx);
         h.finalize()
     };
 
-    // ---- final hash ----
-    let mut buf = [0u8; 4 + 64];
-    buf[..4].copy_from_slice(&SIGHASH_ALL.to_le_bytes());
-    buf[4..36].copy_from_slice(prefix_hash);
-    buf[36..].copy_from_slice(&witness_hash);
-    Ok(blake256::sum256_68(&buf))
+    Ok(finalize_sighash(prefix_hash, &witness_hash))
+}
+
+/// Sequential batch-signing cursor for `SigHashAll` witness hashing across
+/// inputs `0..n_in`.
+///
+/// Below `WITNESS_STACK_CAP` (<= 225 P2PKH/stake-P2PKH inputs), delegates to
+/// the one-shot stack buffer fast path. Above it, keeps a running
+/// `PublicBlake256` state over `wver || varint(n_in) || [0x00; idx]` so each
+/// input clones the already-compressed zero prefix and advances it by one zero
+/// byte instead of re-hashing the leading zeros from byte 0 — roughly halving
+/// witness BLAKE-256 block compressions on large consolidations.
+#[cfg(any(feature = "airgap", test))]
+pub(crate) struct WitnessSighashCursor {
+    tx_version: u16,
+    n_in: usize,
+    next_idx: usize,
+    prefix_state: Option<PublicBlake256>,
+}
+
+#[cfg(any(feature = "airgap", test))]
+impl WitnessSighashCursor {
+    pub(crate) fn new(tx_version: u16, n_in: usize) -> Self {
+        // Max P2PKH / stake-P2PKH script length is 26 bytes. Only allocate the
+        // streaming prefix state when witness bytes can exceed WITNESS_STACK_CAP.
+        let max_p2pkh_witness = 4usize
+            .saturating_add(varint_size(n_in as u64))
+            .saturating_add(n_in.saturating_sub(1))
+            .saturating_add(1 + 26);
+        let prefix_state = if n_in > 0 && max_p2pkh_witness > WITNESS_STACK_CAP {
+            let wver = (tx_version as u32) | (SIGHASH_SERIALIZE_WITNESS << 16);
+            let mut h = PublicBlake256::new();
+            h.update(&wver.to_le_bytes());
+            update_varint_public(&mut h, n_in as u64);
+            Some(h)
+        } else {
+            None
+        };
+        WitnessSighashCursor {
+            tx_version,
+            n_in,
+            next_idx: 0,
+            prefix_state,
+        }
+    }
+
+    pub(crate) fn sighash_next(
+        &mut self,
+        idx: usize,
+        sign_script: &[u8],
+        prefix_hash: &[u8; 32],
+    ) -> Result<[u8; 32], Error> {
+        if idx != self.next_idx || idx >= self.n_in {
+            return Err(Error::SigHashIndex);
+        }
+        self.next_idx += 1;
+        if let Some(ref mut st) = self.prefix_state {
+            let mut h = st.clone();
+            update_varint_public(&mut h, sign_script.len() as u64);
+            h.update(sign_script);
+            h.update_zeros(self.n_in - 1 - idx);
+            let witness_hash = h.finalize();
+            st.update_zeros(1);
+            Ok(finalize_sighash(prefix_hash, &witness_hash))
+        } else {
+            signature_hash_all_for_count(self.tx_version, self.n_in, idx, sign_script, prefix_hash)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn witness_cursor_matches_single_input_sighash_across_stack_cap() {
+        let prefix_hash = [0x42u8; 32];
+        let p2pkh = [0x76u8; 25];
+        let stake_p2pkh = [0xbdu8; 26];
+
+        for n_in in [1usize, 10, 224, 225, 226, 300] {
+            let mut cursor = WitnessSighashCursor::new(1, n_in);
+            for idx in 0..n_in {
+                let script: &[u8] = if idx % 3 == 0 { &stake_p2pkh } else { &p2pkh };
+                let got = cursor.sighash_next(idx, script, &prefix_hash).unwrap();
+                let want =
+                    signature_hash_all_for_count(1, n_in, idx, script, &prefix_hash).unwrap();
+                assert_eq!(got, want, "n_in={n_in}, idx={idx}");
+            }
+            assert_eq!(
+                cursor.sighash_next(n_in, &p2pkh, &prefix_hash),
+                Err(Error::SigHashIndex)
+            );
+        }
+
+        // Out-of-order index must be rejected.
+        let mut cursor = WitnessSighashCursor::new(1, 3);
+        assert_eq!(
+            cursor.sighash_next(1, &p2pkh, &prefix_hash),
+            Err(Error::SigHashIndex)
+        );
+    }
 }

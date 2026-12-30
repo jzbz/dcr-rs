@@ -53,6 +53,20 @@ pub fn check_encode(payload: &[u8], prefix: [u8; 2]) -> String {
     bs58::encode(buf).into_string()
 }
 
+/// Fast path for encoding a public 20-byte address hash (`2-byte prefix ||
+/// 20-byte hash160 || 4-byte double-BLAKE256 checksum`) on the stack without
+/// secret-wiping fences.
+pub(crate) fn check_encode_20(hash: &[u8; 20], prefix: [u8; 2]) -> String {
+    let mut body = [0u8; 22];
+    body[..2].copy_from_slice(&prefix);
+    body[2..22].copy_from_slice(hash);
+    let cksum = blake256::sum256d_22(&body);
+    let mut full = [0u8; 26];
+    full[..22].copy_from_slice(&body);
+    full[22..26].copy_from_slice(&cksum);
+    bs58::encode(&full).into_string()
+}
+
 /// Longest base58 string this crate will decode.
 ///
 /// Base58 decoding is quadratic in the input length, so an unbounded string is a
