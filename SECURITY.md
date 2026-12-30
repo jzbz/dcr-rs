@@ -10,12 +10,13 @@ trust it with money.
 
 What "checked against dcrd" does and does not mean:
 
-- **Does mean:** BLAKE-256, BIP32 chains under both derivation variants and
-  most address vectors are compared against output of dcrd's own code. The
-  signature hash has no dcrd vector: it is checked by requiring a real mainnet
-  transaction's signatures to verify against the sighash this crate computes.
-  [Correctness](README.md#correctness) in the README says exactly what each
-  vector set covers.
+- **Does mean:** BLAKE-256, BIP32 chains under both derivation variants, most
+  address vectors, Decred message-signing digests/compact signatures, and
+  `SStx` voting/change/commitment scripts are compared against output of dcrd's
+  own code. The signature hash has no dcrd vector: it is checked by requiring a
+  real mainnet transaction's signatures to verify against the sighash this crate
+  computes. [Correctness](README.md#correctness) in the README says exactly
+  what each vector set covers.
 - **Does not mean:** the library is free of memory-handling, timing, validation
   or logic bugs, that the covered surface is complete, or that anyone has
   attacked it. The vectors are committed fixtures; CI does not regenerate them
@@ -78,9 +79,13 @@ from the seed.
 ### Untrusted input
 
 Base58 strings are length-gated before the quadratic decode, airgap packages are
-capped at `airgap::MAX_PACKAGE_BYTES` (512 KiB), and the transaction parser
-rejects hostile counts, non-canonical varints and trailing bytes. A device with
-little RAM should impose its own, far lower, package limit before decoding.
+capped at `airgap::MAX_PACKAGE_BYTES` (512 KiB) and `airgap::MAX_MESSAGE_BYTES`
+(16 KiB), unknown trailing CBOR fields inside airgap structs are skipped in
+O(1) stack with fixed nesting-depth (8) and cumulative item-count (64) budgets
+(zero heap allocation during skip), output scripts are capped at
+`airgap::MAX_SCRIPT_BYTES` (16 KiB), and the transaction parser rejects hostile
+counts, non-canonical varints and trailing bytes. A device with little RAM
+should impose its own, far lower, package limit before decoding.
 
 ### Airgap interop
 

@@ -5,6 +5,71 @@ Notable changes per release. Dates are release dates; for versions before
 
 This library has **not** been independently audited. See [SECURITY.md](SECURITY.md).
 
+## Unreleased (targeting 0.7.0)
+
+**Breaking:** `ReviewSummary` (deliberately not `#[non_exhaustive]`) gained six
+fields (`network`, `account`, `inputs`, `tx_kind`, `op_returns`, `ticket`),
+`SignRequest` gained `network: Option<u8>` (slot 8, omitted for Mainnet so v3
+Mainnet wire bytes stay identical), `TicketPurchaseSummary` and
+`TicketCommitmentSummary` are new structs carrying `voting_is_own` and
+`reward_is_own` ownership proofs, and `default-features = false` now requires
+explicitly enabling either `digest-011` (default) or `digest-010`.
+
+- **Airgap staking, multi-network & message signing:**
+  - Multi-network airgap support (`SignRequest::network` slot 8, defaulting to
+    Mainnet when absent) plus `check_account_key` depth/child-number binding on
+    all review entry points and `check_master_key` depth-0 root-key enforcement
+    on `sign_request` and `sign_message_request`.
+  - Mature stake-tree P2PKH spends (`tree == 1` with `OP_SSTXCHANGE`,
+    `OP_SSGEN`, or `OP_SSRTX` scripts) and `SStx` ticket purchase validation,
+    review, and signing (`TxKind`, `TicketPurchaseSummary`,
+    `TicketCommitmentSummary`, `MAX_INPUTS_PER_SSTX`, `StakeTag`,
+    `SstxCommitment`, `parse_op_return_data`).
+  - Optional cryptographic ownership proofs on P2PKH `SStx` reward commitments
+    and solo voting output 0 (`OutputMeta::is_change` + `branch`/`index` on
+    existing format v3 fields), surfaced via `reward_is_own` and
+    `voting_is_own` and enforced on both review and signing paths.
+  - `dcrd`/`dcrwallet`-compatible compact recoverable message signing
+    (`crate::message`) and CBOR airgap package (`MessageSignRequest`,
+    `MessageReviewSummary`, `MESSAGE_FORMAT_VERSION`, `MAX_MESSAGE_BYTES`).
+- **Security & CBOR hardening:**
+  - Dropped `minicbor/derive` (removing `minicbor-derive`, `syn`, `quote`,
+    `proc-macro2`, and `unicode-ident` from `airgap`-only builds) in favor of
+    manual `Encode`/`Decode` implementations with O(1)-stack, zero-heap bounded
+    CBOR skipping (`MAX_SKIP_DEPTH = 8`, `MAX_SKIP_ITEMS = 64`) and an early
+    `format_version` gate so incompatible v1/v2/v4 schemas return
+    `Error::UnsupportedVersion` instead of `Error::Parse`.
+  - `SignRequest::validate` now verifies `tree == 0` inputs carry standard
+    P2PKH scripts, deduplicates outpoints by `(prev_hash, prev_index)` across
+    trees, and caps output scripts at `MAX_SCRIPT_BYTES` (16 KiB).
+  - `Blake256` wipes its unpacked 64-byte message-word buffer `m` on every
+    secret-hashing compression block.
+- **Performance & embedded memory:**
+  - Promoted `PubBranchDeriver`, `PrivBranchDeriver`, and `EphemeralSecret`
+    (with `ExtPubKey::branch_deriver` and `ExtPrivKey::branch_deriver`) as
+    public APIs for fast watch-only scanning and batch derivation.
+  - `sign_request` now streams `SER_FULL` directly into a single pre-sized
+    buffer (eliminating the intermediate `MsgTx`, cloned output scripts, and
+    per-input `signature_script` heap allocations), scopes `BranchPubCache`
+    before ECDSA signing (~1 KiB stack reduction), and uses a sequential
+    `WitnessSighashCursor` to avoid re-hashing leading witness zeros on large
+    consolidations.
+  - Direct-block `Blake256` compression (removing staging copies and empty-loop
+    volatile wipes in `update`), non-wiping public helpers (`PublicBlake256`,
+    `sum256_public`, `sum256d_22`, `update_zeros`) for public addresses and
+    wire transactions, `BranchPubCache` leaf `hash160` memoization, early-stop
+    `extract_prefix_output_verified` for already-verified duplicate funding
+    prefixes, and `validate_inner` to avoid redundant validation passes.
+- **Compatibility, vectors & CI:**
+  - Added optional `digest-010` feature (`sha2 0.10`, `hmac 0.12`, `ripemd 0.1`)
+    alongside default `digest-011` for workspaces pinning pre-release digest
+    0.11 crates. Note that under `digest-010`, `digest 0.10` and `generic-array`
+    are compiled and hash/HMAC states are not wiped on drop.
+  - Pinned `dcrd`-generated golden vectors for Decred message signing and
+    `SStx` voting/change/reward-commitment scripts in `tests/vectors.rs`.
+  - CI runs `--locked` across all jobs, lints and tests the `digest-010`
+    feature matrix, and tests `--release` with `overflow-checks = true`.
+
 ## 0.6.3 — 2026-11-10
 
 Key hygiene, and one input that was silently misread is now refused. No API

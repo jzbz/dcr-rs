@@ -61,17 +61,22 @@ it are unaffected. `tests/vectors.rs` pins both against vectors generated from
 dcrd's `hdkeychain`.
 - **Transactions** — the dcrd `MsgTx` wire format (prefix ‖ witness),
   byte-exact serialize/parse, txids.
-- **Signing** — the Decred signature hash (not Bitcoin's BIP143) and
-  RFC6979/low-S ECDSA signature scripts for P2PKH inputs (SigHashAll).
-- **Airgap format** (feature `airgap`) — the CBOR unsigned-tx package shared
-  with the KeyOS and Keystone Decred signers, including the trustless review
-  logic (the device re-derives ownership instead of trusting the companion).
-  Format version 3: each input carries the *prefix* serialization of its funding
-  transaction, so the device verifies the amount it displays against a txid it
-  computes itself rather than trusting the companion's assertion.
+- **Signing** — the Decred signature hash (not Bitcoin's BIP143),
+  RFC6979/low-S ECDSA signature scripts for regular P2PKH and mature stake-tree
+  P2PKH (`OP_SSTXCHANGE`, `OP_SSGEN`, `OP_SSRTX`) inputs under SigHashAll,
+  `SStx` ticket purchase review/signing, and `dcrd`/`dcrwallet`-compatible
+  compact recoverable message signing (`message`).
+- **Airgap format** (feature `airgap`) — the CBOR unsigned-tx (`SignRequest`)
+  and message-signing (`MessageSignRequest`) packages shared with the KeyOS and
+  Keystone Decred signers, including the trustless review logic (the device
+  re-derives ownership instead of trusting the companion). Format version 3:
+  each input carries the *prefix* serialization of its funding transaction, so
+  the device verifies the amount it displays against a txid it computes itself
+  rather than trusting the companion's assertion.
 
-Out of scope: networking/RPC, staking, mixing, and transaction-construction
-policy (coin selection, fees).
+Out of scope: networking/RPC, VSP coordination, vote/revocation transaction
+construction, mixing, and transaction-construction policy (coin selection,
+fees).
 
 Elliptic-curve math, HMAC/SHA/RIPEMD, BIP39 wordlists, base58 and CBOR are
 delegated to widely used crates ([`secp256k1`], [`sha2`], [`hmac`], [`ripemd`],
@@ -135,7 +140,8 @@ println!("receive 0: {}", account.address_key(&secp, BRANCH_EXTERNAL, 0)?.p2pkh_
 println!("export:    {}", account.neuter(&secp).to_base58()); // dpub…
 ```
 
-Watch-only side (public CKD below an exported `dpub`):
+Watch-only side (public CKD below an exported `dpub`; use `branch_deriver` when
+deriving many indices on the same branch):
 
 ```rust
 use dcr_rs::{hd::ExtPubKey, secp256k1::Secp256k1, Address};
@@ -144,17 +150,26 @@ let secp = Secp256k1::new();
 let account = ExtPubKey::from_base58("dpub…")?;
 let pubkey = account.pubkey_at(&secp, 0, 5)?;
 let addr = Address::from_pubkey(&pubkey, account.network);
+
+// Or, for gap-limit scanning across a branch:
+let external = account.branch_deriver(&secp, 0)?;
+let addr0 = external.derive_address(&secp, 0)?;
 ```
 
 Air-gapped signing (feature `airgap`):
 
 ```rust
-use dcr_rs::{decode_sign_request, sign_request};
+use dcr_rs::{decode_sign_request, sign_request, TxKind};
 
 let req = decode_sign_request(&qr_payload)?;
 req.check_owned_inputs(&secp, &account_pub)?;          // inputs really ours?
 let review = req.review_owned(&secp, &account_pub)?;   // trustless UI summary
-// review.recipients is the headline amount; review.change is proven ours.
+// Branch on `review.tx_kind` (and destructure `ReviewSummary`):
+// - `TxKind::Regular`: non-owned spendable outputs live in `review.recipients`,
+//   proven change in `review.change`, zero-value OP_RETURN payloads in `review.op_returns`.
+// - `TxKind::TicketPurchase`: the OP_SSTX voting output and reward commitments live
+//   in `review.ticket` (with `voting_is_own` / `reward_is_own` ownership proofs),
+//   while positive-value OP_SSTXCHANGE outputs live in `change` or `recipients`.
 // Anything the companion lied about is already an Err by this point.
 show_and_confirm(&review);
 let signed_tx = sign_request(&secp, &master, &req)?;   // broadcast-ready bytes
@@ -174,11 +189,12 @@ minor even when no Rust signature moves:
 
 - **A change to any derived key or address.** A restored seed has to produce
   the same wallet on every version that claims compatibility.
-- **The airgap wire format.** The decoder accepts exactly one
-  `airgap::FORMAT_VERSION`, so a signer and a companion on different minors
-  may stop understanding each other.
+- **The airgap wire format.** The decoders accept exactly one
+  `airgap::FORMAT_VERSION` and one `airgap::MESSAGE_FORMAT_VERSION`, so a
+  signer and a companion on different minors may stop understanding each other.
 - **A policy constant's value** — `MAX_INPUTS`, `MAX_OUTPUTS`,
-  `MAX_PACKAGE_BYTES`, `FEE_ALWAYS_ALLOWED_ATOMS`, `MAX_FEE_FRACTION_DIVISOR`.
+  `MAX_INPUTS_PER_SSTX`, `MAX_PACKAGE_BYTES`, `MAX_MESSAGE_BYTES`,
+  `MAX_SCRIPT_BYTES`, `FEE_ALWAYS_ALLOWED_ATOMS`, `MAX_FEE_FRACTION_DIVISOR`.
   A device's accept/refuse behaviour is built on them.
 - **A semver-incompatible `secp256k1`.** It is re-exported and its types appear
   in this crate's signatures, so its semver-compatible range (currently
@@ -189,14 +205,19 @@ Raising `rust-version` also takes a minor release. Changes are listed in
 
 ## Feature flags
 
-| feature    | default | effect                                                        |
-|------------|---------|---------------------------------------------------------------|
-| `std`      | yes     | std in dependencies + `std::error::Error` impl                |
-| `mnemonic` | yes     | BIP39 (`ExtPrivKey::from_entropy` / `from_phrase`) via `bip39`|
-| `airgap`   | yes     | CBOR sign-request package via `minicbor`                      |
+| feature      | default | effect                                                                                     |
+|--------------|---------|--------------------------------------------------------------------------------------------|
+| `std`        | yes     | std in dependencies + `std::error::Error` impl                                             |
+| `mnemonic`   | yes     | BIP39 (`ExtPrivKey::from_entropy` / `from_phrase`) via `bip39`                             |
+| `airgap`     | yes     | CBOR sign-request and message-signing packages via `minicbor` (manual codec, no proc-macro)|
+| `digest-011` | yes     | `sha2 0.11`, `hmac 0.13`, `ripemd 0.2` with `zeroize`-on-drop hash/HMAC state              |
+| `digest-010` | no      | Legacy `sha2 0.10`, `hmac 0.12`, `ripemd 0.1` compatibility (hash/HMAC state not wiped)    |
 
 With `default-features = false` the crate is `#![no_std]` and needs only
-`alloc`; CI cross-checks `thumbv7em-none-eabihf`.
+`alloc`, **provided one digest backend feature is enabled** (for example
+`default-features = false, features = ["digest-011", "airgap"]`, or
+`digest-010` for workspaces pinning pre-release digest 0.11 crates). CI
+cross-checks both backends on `thumbv7em-none-eabihf`.
 
 ## Correctness
 
@@ -212,6 +233,12 @@ the live network already validated:
   `txscript/stdaddr/address_test.go`; the simnet and remaining regnet rows are
   regression pins over address IDs read from dcrd `chaincfg`, not an independent
   oracle.
+- Decred message-signing known-answer vectors (digests and 65-byte compact
+  recoverable signatures across empty, short, and multi-byte-varint messages)
+  generated from dcrd `wire.WriteVarString`, `chainhash.HashB`, and
+  `dcrec/secp256k1/v4/ecdsa.SignCompact`, and `SStx` voting/change/reward
+  commitment scripts (P2PKH and P2SH with fee limits) cross-checked against
+  dcrd `txscript/v4/stdaddr` and `blockchain/stake/v5`.
 - A **real mainnet transaction** whose embedded signatures must verify against
   our recomputed sighash (`tests/onchain_sighash.rs`) — one wrong byte in the
   sighash or wire layout and this fails — plus its txid and a byte-exact
@@ -231,28 +258,37 @@ cargo test --all-features
 
 - Private key material is overwritten on drop: `ExtPrivKey` secrets and chain
   codes (including every intermediate along a derivation path), BIP32 HMAC
-  outputs, BIP39 mnemonics and seeds, and the buffers used to serialize and
-  parse `dprv` strings. All are volatile writes behind a barrier; the
-  `ExtPrivKey` secret is filled with `0x01` rather than zeros, since the
-  all-zero scalar is not a valid key. None of it reaches a copy a by-value call
-  has already made — this shrinks the window, it does not close it.
-- `ExtPrivKey` deliberately implements neither `Debug` nor `Display`.
+  outputs, BIP39 mnemonics and seeds, `Blake256` chaining/message-word buffers,
+  and the buffers used to serialize and parse `dprv` strings. All are volatile
+  writes behind a barrier; the `ExtPrivKey` secret is filled with `0x01` rather
+  than zeros, since the all-zero scalar is not a valid key. None of it reaches
+  a copy a by-value call has already made — this shrinks the window, it does
+  not close it.
+- `ExtPrivKey` and `PrivBranchDeriver` deliberately implement neither `Debug`
+  nor `Display`.
 - Signatures are RFC6979-deterministic and low-S normalized.
 - Seeds are bounds-checked (16–64 bytes, per BIP32/dcrd), airgap amounts are
   capped at max supply with exact (non-wrapping) fee arithmetic, and the tx
   parser rejects hostile counts/lengths before allocating.
-- The airgap signer re-derives each input's key and refuses to sign when the
-  claimed prevout script does not match (`Error::ScriptMismatch`), refuses
-  out-of-schema derivation paths and stake-tree inputs on its own (even if the
-  caller skipped review), and both the review path *and* the signer re-derive
-  change ownership rather than trusting the companion's `is_change` flags.
+- The airgap signer requires a depth-0 master key, re-derives each input's key,
+  and refuses to sign when the claimed prevout script does not match
+  (`Error::ScriptMismatch`). On its own (even if the caller skipped review), it
+  refuses out-of-schema derivation paths, non-P2PKH regular inputs, `OP_SSTX`
+  voting inputs, non-P2PKH or unsupported stake-tree scripts, and trees `>= 2`,
+  while allowing mature stake-tree P2PKH spends (`OP_SSTXCHANGE`, `OP_SSGEN`,
+  `OP_SSRTX`). Both the review path *and* the signer re-derive ownership for
+  regular change, `OP_SSTXCHANGE`, and any `SStx` reward commitment or voting
+  output carrying a derivation path rather than trusting companion flags.
 - Every airgap entry point validates independently: none assumes a previous
   step ran, so no ordering mistake by a caller can reach the signing guarantees.
 - Untrusted input is bounded before work is done on it: base58 strings are
   length-gated ahead of the quadratic decode, CBOR packages are capped
-  (`airgap::MAX_PACKAGE_BYTES`), and the tx parser rejects hostile
-  counts/lengths and non-canonical varints. Neither the tx parser nor the CBOR
-  package decoder accepts trailing bytes.
+  (`airgap::MAX_PACKAGE_BYTES`, `airgap::MAX_MESSAGE_BYTES`), unknown trailing
+  CBOR fields are skipped in O(1) stack with a fixed nesting/item budget (no
+  unbounded skip stack or `minicbor/derive` proc-macro dependency), output
+  scripts are capped at `airgap::MAX_SCRIPT_BYTES` (16 KiB), and the tx parser
+  rejects hostile counts/lengths and non-canonical varints. Neither the tx
+  parser nor the CBOR package decoders accept trailing bytes.
 - `#![forbid(unsafe_code)]`.
 
 **Build the consuming firmware with `overflow-checks = true`.** This crate uses
